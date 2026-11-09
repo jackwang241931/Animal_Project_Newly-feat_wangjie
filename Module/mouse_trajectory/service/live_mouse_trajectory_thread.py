@@ -2,12 +2,12 @@ import json
 import multiprocessing
 import os
 import queue
+import random
 import shutil
 import threading
 import time
 import traceback
 from collections import deque
-from configparser import ConfigParser
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -35,12 +35,17 @@ from Module.mouse_trajectory.paths import (
     create_experiment_export_dir,
     get_cage_annotated_history_dir,
     get_cage_annotated_latest_dir,
+    get_cage_mouse_candidates_dir,
+    get_cage_mouse_history_dir,
+    get_cage_mouse_latest_dir,
+    get_cage_mouse_selected_dir,
     get_cage_segmentation_dir,
     get_cage_data_dir,
     get_cage_export_dir,
     get_cage_plots_dir,
 )
 from Module.mouse_trajectory.service.e2_xy_predictor import E2XYPredictor
+from Module.mouse_trajectory.utils.dlc_kmeans import select_dlc_kmeans_frames
 from Module.mouse_trajectory.trajectory_tuning import (
     DEFAULT_TRAJECTORY_TUNING,
     TrajectoryTemporalStabilizer,
@@ -94,6 +99,19 @@ def _serialize_corners(corners: BoxCorners | None) -> list[dict[str, Any]] | Non
     if corners is None:
         return None
     return [{"x": float(point["x"]), "y": float(point["y"])} for point in corners.corners]
+
+
+def _as_config_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 class MouseTrajectoryThread(MyQThread):
@@ -166,6 +184,26 @@ class MouseTrajectoryThread(MyQThread):
         self.latest_annotated_path_by_cage: dict[int, Path] = {}
         self.annotated_history_retention_seconds = 300.0
         self.annotated_history_cleanup_interval_seconds = 60.0
+        self.mouse_image_dlc_kmeans_enabled = False
+        self.mouse_image_save_interval_seconds = 0.0
+        self.mouse_image_jpg_quality = 95
+        self.mouse_image_target_count = 50
+        self.mouse_image_collection_interval_seconds = 3600.0
+        self.mouse_image_candidate_limit = 2000
+        self.mouse_image_cluster_resize_width = 30
+        self.mouse_image_cluster_color = False
+        self.mouse_image_kmeans_max_iter = 50
+        self.mouse_image_random_seed = 0
+        self.mouse_image_keep_candidates = False
+        self.mouse_collection_anchor_timestamp = 0.0
+        self.mouse_collection_window_start_by_cage: dict[int, float] = {}
+        self.mouse_collection_window_index_by_cage: dict[int, int] = {}
+        self.mouse_candidate_seen_count_by_cage: dict[int, int] = {}
+        self.mouse_candidate_rng_by_cage: dict[int, random.Random] = {}
+        self.last_mouse_image_schedule_by_cage: dict[int, float] = {}
+        self.last_mouse_image_save_by_cage: dict[int, float] = {}
+        self.latest_mouse_image_path_by_cage: dict[int, Path] = {}
+        self.latest_mouse_image_selection_by_cage: dict[int, dict[str, Any]] = {}
         self.tuning_lock = threading.RLock()
         self.tuning_config_path = PROJECT_ROOT / "config" / "mouse_trajectory_tuning.json"
         self.runtime_tuning = normalize_trajectory_tuning(DEFAULT_TRAJECTORY_TUNING)
@@ -544,6 +582,15 @@ class MouseTrajectoryThread(MyQThread):
 
     def _start_new_export_root(self):
         self.export_root = create_experiment_export_dir()
+        self.mouse_collection_anchor_timestamp = time.time()
+        self.mouse_collection_window_start_by_cage.clear()
+        self.mouse_collection_window_index_by_cage.clear()
+        self.mouse_candidate_seen_count_by_cage.clear()
+        self.mouse_candidate_rng_by_cage.clear()
+        self.last_mouse_image_schedule_by_cage.clear()
+        self.last_mouse_image_save_by_cage.clear()
+        self.latest_mouse_image_path_by_cage.clear()
+        self.latest_mouse_image_selection_by_cage.clear()
         logger.info(f"mouse trajectory experiment export root: {self.export_root}")
 
     def _require_export_root(self) -> Path:
@@ -568,6 +615,30 @@ class MouseTrajectoryThread(MyQThread):
 
     def _get_cage_annotated_history_dir(self, cage_number: int) -> Path:
         return get_cage_annotated_history_dir(
+            cage_number,
+            export_root=self._require_export_root(),
+        )
+
+    def _get_cage_mouse_candidates_dir(self, cage_number: int) -> Path:
+        return get_cage_mouse_candidates_dir(
+            cage_number,
+            export_root=self._require_export_root(),
+        )
+
+    def _get_cage_mouse_latest_dir(self, cage_number: int) -> Path:
+        return get_cage_mouse_latest_dir(
+            cage_number,
+            export_root=self._require_export_root(),
+        )
+
+    def _get_cage_mouse_history_dir(self, cage_number: int) -> Path:
+        return get_cage_mouse_history_dir(
+            cage_number,
+            export_root=self._require_export_root(),
+        )
+
+    def _get_cage_mouse_selected_dir(self, cage_number: int) -> Path:
+        return get_cage_mouse_selected_dir(
             cage_number,
             export_root=self._require_export_root(),
         )
@@ -1054,12 +1125,14 @@ class MouseTrajectoryThread(MyQThread):
                     self.finalize_outputs()
                     super().stop()
                     return
+                self._rollover_due_mouse_image_windows(time.time())
                 time.sleep(0.03)
                 return
 
             self.batch_size_history.append(len(frame_items))
             batch_start = time.perf_counter()
             completed_frame_count = self._process_frame_batch(frame_items)
+            self._rollover_due_mouse_image_windows(time.time())
             self._record_processing_fps(
                 completed_frame_count,
                 time.perf_counter() - batch_start,
@@ -1083,6 +1156,10 @@ class MouseTrajectoryThread(MyQThread):
         self._shutdown_async_executors(wait=False, cancel_pending=True)
         super().stop()
 
+    def set_dlc_kmeans_image_saving(self, enabled: bool) -> None:
+        """Switch between the existing annotated frames and DLC-KMeans images."""
+        self.mouse_image_dlc_kmeans_enabled = bool(enabled)
+
     def finalize_outputs(self):
         with self.finalize_lock:
             if self.final_outputs_done:
@@ -1102,14 +1179,6 @@ class MouseTrajectoryThread(MyQThread):
             trajectory_config = {}
             if camera_config and "MOUSE_TRAJECTORY" in camera_config:
                 trajectory_config = camera_config["MOUSE_TRAJECTORY"]
-            else:
-                parser = ConfigParser()
-                parser.read(
-                    PROJECT_ROOT / "config" / "camera_config.ini",
-                    encoding="utf-8",
-                )
-                if parser.has_section("MOUSE_TRAJECTORY"):
-                    trajectory_config = dict(parser["MOUSE_TRAJECTORY"])
             requested_mode = str(
                 trajectory_config.get(
                     "trajectory_coordinate_mode",
@@ -1306,6 +1375,75 @@ class MouseTrajectoryThread(MyQThread):
                     self.annotated_history_cleanup_interval_seconds,
                 )
                 or self.annotated_history_cleanup_interval_seconds
+            )
+            self.mouse_image_dlc_kmeans_enabled = _as_config_bool(
+                trajectory_config.get(
+                    "mouse_image_dlc_kmeans_enabled",
+                    self.mouse_image_dlc_kmeans_enabled,
+                ),
+                self.mouse_image_dlc_kmeans_enabled,
+            )
+            self.mouse_image_save_interval_seconds = max(
+                float(
+                    trajectory_config.get(
+                        "mouse_image_save_interval_seconds",
+                        self.mouse_image_save_interval_seconds,
+                    )
+                    or 0.0
+                ),
+                0.0,
+            )
+            self.mouse_image_jpg_quality = max(
+                1,
+                min(
+                    100,
+                    int(
+                        float(
+                            trajectory_config.get(
+                                "mouse_image_jpg_quality",
+                                self.mouse_image_jpg_quality,
+                            )
+                            or self.mouse_image_jpg_quality
+                        )
+                    ),
+                ),
+            )
+            self.mouse_image_target_count = max(
+                int(float(trajectory_config.get("mouse_image_target_count", self.mouse_image_target_count) or self.mouse_image_target_count)),
+                1,
+            )
+            self.mouse_image_collection_interval_seconds = max(
+                float(
+                    trajectory_config.get(
+                        "mouse_image_collection_interval_seconds",
+                        self.mouse_image_collection_interval_seconds,
+                    )
+                    or self.mouse_image_collection_interval_seconds
+                ),
+                1.0,
+            )
+            self.mouse_image_candidate_limit = max(
+                int(float(trajectory_config.get("mouse_image_candidate_limit", self.mouse_image_candidate_limit) or self.mouse_image_candidate_limit)),
+                self.mouse_image_target_count,
+            )
+            self.mouse_image_cluster_resize_width = max(
+                int(float(trajectory_config.get("mouse_image_cluster_resize_width", self.mouse_image_cluster_resize_width) or self.mouse_image_cluster_resize_width)),
+                1,
+            )
+            self.mouse_image_cluster_color = _as_config_bool(
+                trajectory_config.get("mouse_image_cluster_color", self.mouse_image_cluster_color),
+                self.mouse_image_cluster_color,
+            )
+            self.mouse_image_kmeans_max_iter = max(
+                int(float(trajectory_config.get("mouse_image_kmeans_max_iter", self.mouse_image_kmeans_max_iter) or self.mouse_image_kmeans_max_iter)),
+                1,
+            )
+            self.mouse_image_random_seed = int(
+                float(trajectory_config.get("mouse_image_random_seed", self.mouse_image_random_seed) or 0)
+            )
+            self.mouse_image_keep_candidates = _as_config_bool(
+                trajectory_config.get("mouse_image_keep_candidates", self.mouse_image_keep_candidates),
+                self.mouse_image_keep_candidates,
             )
             self.yolo_fps_safety_factor = max(
                 min(
@@ -2101,6 +2239,15 @@ class MouseTrajectoryThread(MyQThread):
         solved: dict[str, Any] | None,
         status: str,
     ) -> tuple[Path | None, Path | None]:
+        if self.mouse_image_dlc_kmeans_enabled:
+            return self._schedule_dlc_kmeans_candidate(
+                cage_number,
+                frame_id,
+                timestamp,
+                image_source,
+                mouse_box,
+            )
+
         last_schedule_time = self.last_annotated_schedule_by_cage.get(cage_number, 0.0)
         if (
             self.annotated_save_interval_seconds > 0
@@ -2124,6 +2271,358 @@ class MouseTrajectoryThread(MyQThread):
         if submitted:
             self.last_annotated_schedule_by_cage[cage_number] = timestamp
         return self.latest_annotated_path_by_cage.get(cage_number), None
+
+    def _schedule_dlc_kmeans_candidate(
+        self,
+        cage_number: int,
+        frame_id: int,
+        timestamp: float,
+        image_source: Path | Any,
+        mouse_box: DetectionBox | None,
+    ) -> tuple[Path | None, Path | None]:
+        if mouse_box is None or image_source is None:
+            return self.latest_mouse_image_path_by_cage.get(cage_number), None
+
+        self._rollover_mouse_image_hours(cage_number, timestamp)
+        last_schedule_time = self.last_mouse_image_schedule_by_cage.get(cage_number, 0.0)
+        if (
+            self.mouse_image_save_interval_seconds > 0
+            and timestamp - last_schedule_time < self.mouse_image_save_interval_seconds
+        ):
+            return self.latest_mouse_image_path_by_cage.get(cage_number), None
+
+        image_for_save = image_source.copy() if isinstance(image_source, np.ndarray) else image_source
+        submitted = self._submit_async_job(
+            ("dlc_kmeans_candidate", int(cage_number)),
+            self.preview_executor,
+            self._save_dlc_kmeans_candidate,
+            cage_number,
+            frame_id,
+            timestamp,
+            image_for_save,
+        )
+        if submitted:
+            self.last_mouse_image_schedule_by_cage[cage_number] = timestamp
+        return self.latest_mouse_image_path_by_cage.get(cage_number), None
+
+    def _save_dlc_kmeans_candidate(
+        self,
+        cage_number: int,
+        frame_id: int,
+        timestamp: float,
+        image_source: Path | Any,
+    ) -> tuple[Path | None, Path | None]:
+        try:
+            image = (
+                cv2.imread(str(image_source), cv2.IMREAD_COLOR)
+                if isinstance(image_source, (Path, str))
+                else image_source
+            )
+            if image is None or image.ndim not in (2, 3) or image.shape[0] <= 0 or image.shape[1] <= 0:
+                return None, None
+
+            encode_start = time.perf_counter()
+            encoded_ok, encoded = cv2.imencode(
+                ".jpg",
+                image,
+                [int(cv2.IMWRITE_JPEG_QUALITY), int(self.mouse_image_jpg_quality)],
+            )
+            self._record_stage_timing(
+                "mouse_dlc_kmeans_candidate_encode",
+                (time.perf_counter() - encode_start) * 1000.0,
+            )
+            if not encoded_ok:
+                return None, None
+            encoded_bytes = encoded.tobytes()
+
+            latest_path = self._get_cage_mouse_latest_dir(cage_number) / "mouse_detection_latest.jpg"
+            seen_count = self.mouse_candidate_seen_count_by_cage.get(cage_number, 0) + 1
+            self.mouse_candidate_seen_count_by_cage[cage_number] = seen_count
+            if seen_count <= self.mouse_image_candidate_limit:
+                candidate_slot = seen_count
+            else:
+                rng = self.mouse_candidate_rng_by_cage.setdefault(
+                    cage_number,
+                    random.Random(self.mouse_image_random_seed + int(cage_number) * 1_000_003),
+                )
+                replacement_index = rng.randrange(seen_count)
+                candidate_slot = (
+                    replacement_index + 1
+                    if replacement_index < self.mouse_image_candidate_limit
+                    else None
+                )
+            candidate_path = (
+                self._get_cage_mouse_candidates_dir(cage_number)
+                / f"candidate_{candidate_slot:06d}.jpg"
+                if candidate_slot is not None
+                else None
+            )
+
+            write_start = time.perf_counter()
+            saved_latest = self._write_encoded_jpg_atomic(latest_path, encoded_bytes)
+            saved_candidate = bool(
+                candidate_path is not None
+                and self._write_encoded_jpg_atomic(candidate_path, encoded_bytes)
+            )
+            self._record_stage_timing(
+                "mouse_dlc_kmeans_candidate_write",
+                (time.perf_counter() - write_start) * 1000.0,
+            )
+            if saved_latest:
+                self.latest_mouse_image_path_by_cage[cage_number] = latest_path
+            if saved_latest or saved_candidate:
+                self.last_mouse_image_save_by_cage[cage_number] = timestamp
+            if not saved_latest or (candidate_path is not None and not saved_candidate):
+                logger.warning(
+                    f"DLC-KMeans candidate image write incomplete cage={cage_number}, frame={frame_id}"
+                )
+            return latest_path if saved_latest else None, candidate_path if saved_candidate else None
+        except Exception as error:
+            logger.error(f"save DLC-KMeans candidate failed cage={cage_number}, frame={frame_id}: {error}")
+            return None, None
+
+    @staticmethod
+    def _clear_generated_mouse_image_outputs(output_dir: Path) -> None:
+        if not output_dir.exists():
+            return
+        for file_path in output_dir.iterdir():
+            if file_path.is_file() and (
+                file_path.name == "selection_manifest.json"
+                or (file_path.name.startswith("mouse_") and file_path.suffix.lower() in {".jpg", ".jpeg"})
+            ):
+                file_path.unlink()
+
+    @staticmethod
+    def _remove_mouse_candidate_files(candidates_dir: Path) -> None:
+        if not candidates_dir.exists():
+            return
+        for file_path in candidates_dir.iterdir():
+            if file_path.is_file() and file_path.name.startswith("candidate_") and file_path.suffix.lower() in {".jpg", ".jpeg"}:
+                file_path.unlink()
+        try:
+            candidates_dir.rmdir()
+        except OSError:
+            pass
+
+    def _ensure_mouse_image_window(self, cage_number: int, timestamp: float) -> None:
+        cage_number = int(cage_number)
+        if cage_number in self.mouse_collection_window_start_by_cage:
+            return
+        interval = self.mouse_image_collection_interval_seconds
+        anchor = float(self.mouse_collection_anchor_timestamp or timestamp)
+        if timestamp < anchor:
+            anchor = float(timestamp)
+            self.mouse_collection_anchor_timestamp = anchor
+        elapsed_intervals = max(int((timestamp - anchor) // interval), 0)
+        self.mouse_collection_window_start_by_cage[cage_number] = anchor + elapsed_intervals * interval
+        self.mouse_collection_window_index_by_cage[cage_number] = elapsed_intervals + 1
+
+    def _wait_for_dlc_kmeans_candidate(self, cage_number: int) -> None:
+        job_key = ("dlc_kmeans_candidate", int(cage_number))
+        while True:
+            with self.async_job_lock:
+                future = self.async_jobs.get(job_key)
+            if future is None:
+                return
+            try:
+                future.result()
+            except Exception:
+                return
+
+    def _reset_mouse_candidate_state(self, cage_number: int) -> None:
+        cage_number = int(cage_number)
+        self.mouse_candidate_seen_count_by_cage.pop(cage_number, None)
+        self.mouse_candidate_rng_by_cage.pop(cage_number, None)
+        self.last_mouse_image_schedule_by_cage.pop(cage_number, None)
+        self.last_mouse_image_save_by_cage.pop(cage_number, None)
+        self._remove_mouse_candidate_files(self._get_cage_mouse_candidates_dir(cage_number))
+
+    @staticmethod
+    def _format_mouse_batch_timestamp(timestamp: float) -> str:
+        return datetime.fromtimestamp(timestamp).strftime("%Y%m%d_%H%M%S")
+
+    def _rollover_mouse_image_hours(self, cage_number: int, timestamp: float) -> None:
+        cage_number = int(cage_number)
+        timestamp = float(timestamp)
+        self._ensure_mouse_image_window(cage_number, timestamp)
+        interval = self.mouse_image_collection_interval_seconds
+        while True:
+            window_start = self.mouse_collection_window_start_by_cage[cage_number]
+            window_end = window_start + interval
+            if timestamp < window_end:
+                return
+            self._wait_for_dlc_kmeans_candidate(cage_number)
+            candidates = sorted(self._get_cage_mouse_candidates_dir(cage_number).glob("candidate_*.jpg"))
+            if candidates:
+                try:
+                    summary = self._finalize_mouse_image_set(
+                        cage_number,
+                        window_start=window_start,
+                        window_end=window_end,
+                        window_index=self.mouse_collection_window_index_by_cage[cage_number],
+                        partial=False,
+                    )
+                except Exception:
+                    logger.exception(
+                        f"scheduled DLC-KMeans image selection failed cage={cage_number}, window={window_start}..{window_end}"
+                    )
+                    return
+                if summary.get("outputCount") != self.mouse_image_target_count:
+                    logger.error(
+                        f"DLC-KMeans output incomplete cage={cage_number}: {summary.get('outputCount', 0)}"
+                    )
+                    return
+                self.latest_mouse_image_selection_by_cage[cage_number] = summary
+            self._reset_mouse_candidate_state(cage_number)
+            self.mouse_collection_window_start_by_cage[cage_number] = window_end
+            self.mouse_collection_window_index_by_cage[cage_number] += 1
+
+    def _rollover_due_mouse_image_windows(self, timestamp: float) -> None:
+        for cage_number in sorted(self.mouse_collection_window_start_by_cage):
+            self._rollover_mouse_image_hours(cage_number, timestamp)
+
+    def _finalize_partial_mouse_image_hour(self, cage_number: int) -> dict[str, Any]:
+        cage_number = int(cage_number)
+        timestamp = time.time()
+        self._ensure_mouse_image_window(cage_number, timestamp)
+        self._wait_for_dlc_kmeans_candidate(cage_number)
+        candidates = sorted(self._get_cage_mouse_candidates_dir(cage_number).glob("candidate_*.jpg"))
+        if not candidates:
+            return dict(self.latest_mouse_image_selection_by_cage.get(cage_number, {}))
+        summary = self._finalize_mouse_image_set(
+            cage_number,
+            window_start=self.mouse_collection_window_start_by_cage[cage_number],
+            window_end=max(timestamp, self.mouse_collection_window_start_by_cage[cage_number]),
+            window_index=self.mouse_collection_window_index_by_cage[cage_number],
+            partial=True,
+        )
+        if summary.get("outputCount") == self.mouse_image_target_count:
+            self.latest_mouse_image_selection_by_cage[cage_number] = summary
+            self._reset_mouse_candidate_state(cage_number)
+        return summary
+
+    def _finalize_mouse_image_set(
+        self,
+        cage_number: int,
+        *,
+        window_start: float,
+        window_end: float,
+        window_index: int,
+        partial: bool,
+    ) -> dict[str, Any]:
+        selection_started = time.perf_counter()
+        candidates_dir = self._get_cage_mouse_candidates_dir(cage_number)
+        candidate_paths = sorted(candidates_dir.glob("candidate_*.jpg"))
+        selected_dir = self._get_cage_mouse_selected_dir(cage_number)
+        selection = select_dlc_kmeans_frames(
+            candidate_paths,
+            target_count=self.mouse_image_target_count,
+            resize_width=self.mouse_image_cluster_resize_width,
+            color=self.mouse_image_cluster_color,
+            max_iter=self.mouse_image_kmeans_max_iter,
+            random_seed=self.mouse_image_random_seed + int(cage_number),
+        )
+        unique_count = len(selection.image_paths)
+        if not unique_count:
+            return {
+                "algorithm": "dlc_kmeans",
+                "targetCount": self.mouse_image_target_count,
+                "windowIndex": int(window_index),
+                "storedCandidateCount": len(candidate_paths),
+                "validCandidateCount": selection.candidate_count,
+                "outputCount": 0,
+                "emptyReason": "no_mouse_detection" if not candidate_paths else "no_readable_candidate_images",
+            }
+
+        self._clear_generated_mouse_image_outputs(selected_dir)
+        batch_suffix = "_partial" if partial else ""
+        batch_name = (
+            f"hour_{int(window_index):04d}_"
+            f"{self._format_mouse_batch_timestamp(window_start)}_"
+            f"{self._format_mouse_batch_timestamp(window_end)}{batch_suffix}"
+        )
+        history_batch_dir = self._get_cage_mouse_history_dir(cage_number) / batch_name
+        history_batch_dir.mkdir(parents=True, exist_ok=True)
+        self._clear_generated_mouse_image_outputs(history_batch_dir)
+
+        output_frames: list[dict[str, Any]] = []
+        source_dimensions: dict[Path, tuple[int, int]] = {}
+        for output_index in range(self.mouse_image_target_count):
+            source_index = output_index % unique_count
+            source_path = selection.image_paths[source_index]
+            output_name = f"mouse_{output_index + 1:03d}.jpg"
+            image_bytes = source_path.read_bytes()
+            if not self._write_encoded_jpg_atomic(selected_dir / output_name, image_bytes):
+                raise OSError(f"failed to save selected image: {selected_dir / output_name}")
+            if not self._write_encoded_jpg_atomic(history_batch_dir / output_name, image_bytes):
+                raise OSError(f"failed to save history image: {history_batch_dir / output_name}")
+            if source_path not in source_dimensions:
+                source_image = cv2.imread(str(source_path), cv2.IMREAD_UNCHANGED)
+                source_dimensions[source_path] = (
+                    int(source_image.shape[1]) if source_image is not None else 0,
+                    int(source_image.shape[0]) if source_image is not None else 0,
+                )
+            source_width, source_height = source_dimensions[source_path]
+            output_frames.append(
+                {
+                    "output": output_name,
+                    "sourceCandidate": source_path.name,
+                    "clusterId": int(selection.cluster_ids[source_index]),
+                    "paddedDuplicate": output_index >= unique_count,
+                    "duplicateOf": f"mouse_{source_index + 1:03d}.jpg" if output_index >= unique_count else None,
+                    "width": source_width,
+                    "height": source_height,
+                }
+            )
+
+        summary = {
+            "version": 2,
+            "algorithm": "dlc_kmeans",
+            "featureMethod": "downsampled_frame_vector_mean_centered",
+            "clusterResizeWidth": self.mouse_image_cluster_resize_width,
+            "clusterColor": self.mouse_image_cluster_color,
+            "targetCount": self.mouse_image_target_count,
+            "collectionIntervalSeconds": self.mouse_image_collection_interval_seconds,
+            "windowIndex": int(window_index),
+            "windowStart": float(window_start),
+            "windowEnd": float(window_end),
+            "windowStartDatetime": datetime.fromtimestamp(window_start).isoformat(timespec="milliseconds"),
+            "windowEndDatetime": datetime.fromtimestamp(window_end).isoformat(timespec="milliseconds"),
+            "partialHour": bool(partial),
+            "currentDirectory": str(selected_dir),
+            "historyDirectory": str(history_batch_dir),
+            "detectedFramesSeen": self.mouse_candidate_seen_count_by_cage.get(cage_number, 0),
+            "storedCandidateCount": len(candidate_paths),
+            "validCandidateCount": selection.candidate_count,
+            "invalidCandidateCount": selection.invalid_candidate_count,
+            "selectedUniqueCount": unique_count,
+            "paddedCount": max(self.mouse_image_target_count - unique_count, 0),
+            "outputCount": len(output_frames),
+            "originalResolutionPreserved": True,
+            "boundingBoxesDrawn": False,
+            "candidateLimit": self.mouse_image_candidate_limit,
+            "candidatesKept": self.mouse_image_keep_candidates,
+            "frames": output_frames,
+        }
+        manifest_text = json.dumps(summary, ensure_ascii=False, indent=2)
+        self._write_text_atomic(selected_dir / "selection_manifest.json", manifest_text, encoding="utf-8")
+        self._write_text_atomic(history_batch_dir / "selection_manifest.json", manifest_text, encoding="utf-8")
+        if self.mouse_image_keep_candidates:
+            history_candidates_dir = history_batch_dir / "candidates"
+            history_candidates_dir.mkdir(parents=True, exist_ok=True)
+            for candidate_path in candidate_paths:
+                self._write_encoded_jpg_atomic(history_candidates_dir / candidate_path.name, candidate_path.read_bytes())
+        self._record_stage_timing(
+            "mouse_dlc_kmeans_finalize",
+            (time.perf_counter() - selection_started) * 1000.0,
+        )
+        if len(output_frames) == self.mouse_image_target_count:
+            self._remove_mouse_candidate_files(candidates_dir)
+        logger.info(
+            f"mouse DLC-KMeans selection finished cage={cage_number}, candidates={selection.candidate_count}, "
+            f"unique={unique_count}, output={len(output_frames)}, window={window_index}, partial={partial}"
+        )
+        return summary
 
     def _process_frame_batch(self, frame_items: list[tuple[int, dict[str, Any]]]):
         if self.mouse_model is None:
@@ -3109,15 +3608,16 @@ class MouseTrajectoryThread(MyQThread):
             solved=solved,
             status=status,
         )
-        self._schedule_saved_color_frame_annotation(
-            cage_number=cage_number,
-            image_source=item.get("source_frame"),
-            color_source_path=item.get("color_source_path"),
-            corners=corners,
-            mouse_box=mouse_box,
-            solved=solved,
-            status=status,
-        )
+        if not self.mouse_image_dlc_kmeans_enabled:
+            self._schedule_saved_color_frame_annotation(
+                cage_number=cage_number,
+                image_source=item.get("source_frame"),
+                color_source_path=item.get("color_source_path"),
+                corners=corners,
+                mouse_box=mouse_box,
+                solved=solved,
+                status=status,
+            )
         self._delete_processed_color_source(
             item.get("color_source_path"),
             mouse_annotated_history_path,
@@ -4150,6 +4650,20 @@ class MouseTrajectoryThread(MyQThread):
                         f"mouse trajectory final window plot failed cage={cage_number}"
                     )
 
+            mouse_image_summary: dict[str, Any] = {}
+            candidates_dir = (
+                self._get_cage_export_dir(cage_number)
+                / "mouse_images"
+                / "candidates"
+            )
+            if self.mouse_image_dlc_kmeans_enabled or any(candidates_dir.glob("candidate_*.jpg")):
+                try:
+                    mouse_image_summary = self._finalize_partial_mouse_image_hour(cage_number)
+                except Exception:
+                    logger.exception(
+                        f"mouse DLC-KMeans final image selection failed cage={cage_number}"
+                    )
+
             final_data_ok = self._finalize_data_outputs(cage_number, shift_log)
             total_plot_rows = self._get_total_plot_rows_snapshot(cage_number)
             plot_paths: dict[str, str] = {}
@@ -4207,6 +4721,7 @@ class MouseTrajectoryThread(MyQThread):
                         else None
                     ),
                     "solved": None,
+                    "mouse_image_selection": mouse_image_summary,
                 }
             )
 

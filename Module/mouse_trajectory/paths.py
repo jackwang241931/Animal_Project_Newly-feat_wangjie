@@ -193,6 +193,36 @@ def get_cage_annotated_history_dir(cage_number: int, export_root: Path | str | N
     return history_dir
 
 
+def get_cage_mouse_images_dir(cage_number: int, export_root: Path | str | None = None) -> Path:
+    mouse_images_dir = get_cage_export_dir(cage_number, export_root=export_root) / "mouse_images"
+    mouse_images_dir.mkdir(parents=True, exist_ok=True)
+    return mouse_images_dir
+
+
+def get_cage_mouse_candidates_dir(cage_number: int, export_root: Path | str | None = None) -> Path:
+    candidates_dir = get_cage_mouse_images_dir(cage_number, export_root=export_root) / "candidates"
+    candidates_dir.mkdir(parents=True, exist_ok=True)
+    return candidates_dir
+
+
+def get_cage_mouse_selected_dir(cage_number: int, export_root: Path | str | None = None) -> Path:
+    selected_dir = get_cage_mouse_images_dir(cage_number, export_root=export_root) / "current"
+    selected_dir.mkdir(parents=True, exist_ok=True)
+    return selected_dir
+
+
+def get_cage_mouse_history_dir(cage_number: int, export_root: Path | str | None = None) -> Path:
+    history_dir = get_cage_mouse_images_dir(cage_number, export_root=export_root) / "history"
+    history_dir.mkdir(parents=True, exist_ok=True)
+    return history_dir
+
+
+def get_cage_mouse_latest_dir(cage_number: int, export_root: Path | str | None = None) -> Path:
+    latest_dir = get_cage_mouse_images_dir(cage_number, export_root=export_root) / "latest"
+    latest_dir.mkdir(parents=True, exist_ok=True)
+    return latest_dir
+
+
 def get_cage_segmentation_dir(cage_number: int, export_root: Path | str | None = None) -> Path:
     segmentation_dir = get_cage_export_dir(cage_number, export_root=export_root) / "segmentation"
     segmentation_dir.mkdir(parents=True, exist_ok=True)

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import os
 import copy
+import re
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from PyQt6.QtCore import QTimer, Qt, QTime, pyqtSignal
@@ -25,6 +28,7 @@ from public.util.lighting_schedule import (
     default_lighting_schedule,
     normalize_lighting_schedule,
 )
+from public.util.project_paths import PROJECT_ROOT
 
 
 class BehaviorCategorySelector(QWidget):
@@ -809,6 +813,29 @@ class ExperimentConfigPage(QWidget):
             header.addWidget(action)
             column_layout.addLayout(header)
 
+            if kind == "deep":
+                camera_config = global_setting.get_setting("camera_config", {}) or {}
+                trajectory_config = (
+                    camera_config.get("MOUSE_TRAJECTORY", {})
+                    if isinstance(camera_config, Mapping)
+                    else {}
+                )
+                save_cluster_images = str(
+                    trajectory_config.get("mouse_image_dlc_kmeans_enabled", "false")
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                self.save_cluster_images_checkbox = QCheckBox(
+                    "保存DLC-KMeans聚类图片"
+                )
+                self.save_cluster_images_checkbox.setChecked(save_cluster_images)
+                self.save_cluster_images_checkbox.setToolTip(
+                    "开启后收集YOLO检出小鼠的原始图像，按DLC-KMeans流程选取代表帧并保存；关闭后沿用原有标注图保存逻辑。\n"
+                    "设置保存到 config/camera_config.ini；运行中的轨迹服务会立即切换。"
+                )
+                self.save_cluster_images_checkbox.toggled.connect(
+                    self._on_save_cluster_images_toggled
+                )
+                column_layout.addWidget(self.save_cluster_images_checkbox)
+
             grid = QGridLayout()
             grid.setHorizontalSpacing(6)
             grid.setVerticalSpacing(6)
@@ -840,6 +867,105 @@ class ExperimentConfigPage(QWidget):
         )
         path = os.fspath(file_name)
         return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
+    @staticmethod
+    def _write_camera_ini_option(section_name: str, option_name: str, value: str) -> None:
+        """Update one INI option while preserving the file's comments and layout."""
+        config_path = PROJECT_ROOT / "config" / "camera_config.ini"
+        text = config_path.read_text(encoding="utf-8-sig")
+        lines = text.splitlines(keepends=True)
+        newline = "\r\n" if "\r\n" in text else "\n"
+        section_pattern = re.compile(
+            rf"^\s*\[{re.escape(section_name)}\]\s*(?:[;#].*)?$",
+            re.IGNORECASE,
+        )
+        option_pattern = re.compile(rf"^(\s*){re.escape(option_name)}\s*=.*$", re.IGNORECASE)
+
+        section_index = next(
+            (index for index, line in enumerate(lines) if section_pattern.match(line.rstrip("\r\n"))),
+            None,
+        )
+        if section_index is None:
+            if text and not text.endswith(("\n", "\r")):
+                lines.append(newline)
+            lines.extend([f"[{section_name}]{newline}", f"{option_name} = {value}{newline}"])
+        else:
+            section_end = next(
+                (
+                    index
+                    for index in range(section_index + 1, len(lines))
+                    if re.match(r"^\s*\[[^]]+\]", lines[index].rstrip("\r\n"))
+                ),
+                len(lines),
+            )
+            option_index = next(
+                (
+                    index
+                    for index in range(section_index + 1, section_end)
+                    if option_pattern.match(lines[index].rstrip("\r\n"))
+                ),
+                None,
+            )
+            if option_index is None:
+                lines.insert(section_end, f"{option_name} = {value}{newline}")
+            else:
+                match = option_pattern.match(lines[option_index].rstrip("\r\n"))
+                line_ending = "\r\n" if lines[option_index].endswith("\r\n") else "\n"
+                if not lines[option_index].endswith(("\n", "\r")):
+                    line_ending = ""
+                lines[option_index] = f"{match.group(1)}{option_name} = {value}{line_ending}"
+
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="",
+                dir=config_path.parent,
+                prefix=f"{config_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temp_file:
+                temp_name = temp_file.name
+                temp_file.writelines(lines)
+            os.replace(temp_name, config_path)
+        finally:
+            if temp_name and os.path.exists(temp_name):
+                os.remove(temp_name)
+
+    def _on_save_cluster_images_toggled(self, enabled: bool) -> None:
+        camera_config = copy.deepcopy(global_setting.get_setting("camera_config", {}) or {})
+        trajectory_config = camera_config.setdefault("MOUSE_TRAJECTORY", {})
+        previous_value = trajectory_config.get("mouse_image_dlc_kmeans_enabled", "false")
+        try:
+            self._write_camera_ini_option(
+                "MOUSE_TRAJECTORY",
+                "mouse_image_dlc_kmeans_enabled",
+                "true" if enabled else "false",
+            )
+            trajectory_config["mouse_image_dlc_kmeans_enabled"] = "true" if enabled else "false"
+            global_setting.set_setting("camera_config", camera_config)
+            try:
+                from Module.monitor_camera.index import tab_4
+
+                trajectory_thread = getattr(tab_4, "shared_trajectory_thread", None)
+                if trajectory_thread is not None and trajectory_thread.isRunning():
+                    trajectory_thread.set_dlc_kmeans_image_saving(enabled)
+            except Exception as runtime_error:
+                # The persisted INI value will be picked up when the next
+                # trajectory worker is created, even if no live worker exists.
+                logger.debug("未找到运行中的轨迹服务，DLC-KMeans开关将在下次启动时生效：{}", runtime_error)
+        except Exception as error:
+            logger.exception("保存聚类图片开关失败")
+            QMessageBox.warning(
+                self,
+                "保存设置失败",
+                f"无法更新 config/camera_config.ini：{error}",
+            )
+            previous_enabled = str(previous_value).strip().lower() in {"1", "true", "yes", "on"}
+            self.save_cluster_images_checkbox.blockSignals(True)
+            self.save_cluster_images_checkbox.setChecked(previous_enabled)
+            self.save_cluster_images_checkbox.blockSignals(False)
 
     def _read_camera_mapping(self, kind: str) -> dict[int, str]:
         result: dict[int, str] = {}
@@ -1169,6 +1295,8 @@ class ExperimentConfigPage(QWidget):
             else:
                 widget.currentTextChanged.connect(lambda _value: self.save_experiment_config())
         for widget in self.findChildren(QCheckBox):
+            if widget is getattr(self, "save_cluster_images_checkbox", None):
+                continue
             widget.stateChanged.connect(lambda _state: self.save_experiment_config())
         for widget in self.findChildren(BehaviorCategorySelector):
             widget.selectionChanged.connect(self.save_experiment_config)
