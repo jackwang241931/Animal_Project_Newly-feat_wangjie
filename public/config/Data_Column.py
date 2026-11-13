@@ -343,6 +343,17 @@ class Data_Column(Enum):
         "module":None
     }
 
+    RER_RQ_FILTERED = {
+        "id": 64,
+        "column_text": "RER/呼吸熵（5点中位数）",
+        "column_name": "rer_rq_filtered",
+        "unit": "/",
+        "desc": "按鼠笼分别对最近5个有效原始RER取中位数；缺失时不沿用旧值",
+        "data_format": "calculated_data",
+        "note": "原始RER保存在rer_rq列",
+        "module": None
+    }
+
     CV_heat_value = {
         "id": 26,
         "column_text": "CV 热值系数",
@@ -775,6 +786,7 @@ class Data_column_list(Enum):
         Data_Column.VO2,
         Data_Column.VCO2,
         Data_Column.RER_RQ,
+        Data_Column.RER_RQ_FILTERED,
         Data_Column.CV_heat_value,
         Data_Column.EE_energy_expenditure,
         Data_Column.BMR,

@@ -103,6 +103,8 @@ class Send_Message:
 
     def Send(self, resolve, reject):
         serial_lock = global_setting.get_setting('serial_lock', threading.Lock())
+        result = None
+        failure = None
         with serial_lock:
             return_data = None
             parser_message = None
@@ -127,8 +129,7 @@ class Send_Message:
                         f"data={self.send_message.get('data')}"
                     )
                     logger.error(error_msg)
-                    reject(error_msg)
-                    return
+                    failure = error_msg
 
                 # # 如果最终send_state仍为False，抛出异常
                 # if not send_state:
@@ -137,46 +138,52 @@ class Send_Message:
                 #     raise Exception(error_msg)
 
                 # 响应报文是正确的，即发送状态时正确的 进行解析响应报文
-                if send_state:
-                    return_data, parser_message = self.modbus.parse_response(
-                        response=response,
-                        response_hex=response.hex(),
-                        send_state=True,
-                        slave_id=self.send_message['slave_id'],
-                        function_code=self.send_message['function_code']
+                if failure is None:
+                    if send_state:
+                        return_data, parser_message = self.modbus.parse_response(
+                            response=response,
+                            response_hex=response.hex(),
+                            send_state=True,
+                            slave_id=self.send_message['slave_id'],
+                            function_code=self.send_message['function_code']
+                        )
+
+                        # 将解析数据返回给主菜单
+                        self.update_status_main_signal_gui_update.send(
+                            f"{time_util.get_format_from_time(time.time())} | {parser_message}",title=self.update_status_main_signal_gui_update_type)
+                        return_data['data'].append({'desc': '备注', 'value': None})
+                    else:
+                        # 将错误信息返回给主菜单
+                        if return_data:
+                            for data in return_data['data']:
+                                if data and data.get('desc') and data.get('desc') == '备注':
+                                    self.update_status_main_signal_gui_update.send(
+                                        f"{time_util.get_format_from_time(time.time())} |{data.get('value')}",title=self.update_status_main_signal_gui_update_type)
+                                    break
+
+                    # 把返回数据返回给源头
+                    message_struct = ObjectQueueItem(
+                        to="UFC_UGC_ZOS_index",
+                        data=parser_message,
+                        origin='UFC_UGC_ZOS_index_send_thread'
                     )
-
-                    # 将解析数据返回给主菜单
-                    self.update_status_main_signal_gui_update.send(
-                        f"{time_util.get_format_from_time(time.time())} | {parser_message}",title=self.update_status_main_signal_gui_update_type)
-                    return_data['data'].append({'desc': '备注', 'value': None})
-                else:
-                    # 将错误信息返回给主菜单
-                    if return_data:
-                        for data in return_data['data']:
-                            if data and data.get('desc') and data.get('desc') == '备注':
-                                self.update_status_main_signal_gui_update.send(
-                                    f"{time_util.get_format_from_time(time.time())} |{data.get('value')}",title=self.update_status_main_signal_gui_update_type)
-                                break
-
-                # 把返回数据返回给源头
-                message_struct = ObjectQueueItem(
-                    to="UFC_UGC_ZOS_index",
-                    data=parser_message,
-                    origin='UFC_UGC_ZOS_index_send_thread'
-                )
-                global_setting.get_setting("send_message_queue").put(message_struct)
+                    global_setting.get_setting("send_message_queue").put(message_struct)
+                    result = {
+                        "data": return_data,
+                        "message": parser_message,
+                        "send_state": send_state,
+                        "response_hex": response_hex,
+                    }
 
             except Exception as e:
                 logger.error(f"Send方法异常: {e}")
-                reject(e)
-                return
-            resolve({
-                "data": return_data,
-                "message": parser_message,
-                "send_state": send_state,
-                "response_hex": response_hex,
-            })
+                failure = e
+        # Promise callbacks may send another command. Run them after releasing
+        # the non-reentrant serial lock to avoid deadlocking the next read.
+        if failure is not None:
+            reject(failure)
+        else:
+            resolve(result)
 
     def Send_no_promise(self):
         serial_lock = global_setting.get_setting('serial_lock', threading.Lock())

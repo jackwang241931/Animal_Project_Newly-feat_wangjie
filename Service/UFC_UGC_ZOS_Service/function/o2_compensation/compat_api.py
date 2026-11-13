@@ -43,13 +43,13 @@ def _configured_target_points() -> int:
     parser = configparser.ConfigParser()
     try:
         parser.read(_POINTS_CONFIG, encoding="utf-8")
-        value = parser.getint("Calibration", "startup_air_calibration_target_points", fallback=120)
+        value = parser.getint("Calibration", "startup_air_calibration_target_points", fallback=25)
         return max(1, value)
     except (OSError, ValueError, configparser.Error) as exc:
         logger.warning(
-            f"Unable to read O2 calibration point count from {_POINTS_CONFIG}: {exc}; using 120"
+            f"Unable to read O2 calibration point count from {_POINTS_CONFIG}: {exc}; using 25"
         )
-        return 120
+        return 25
 
 
 def _valid_channels() -> set[str]:

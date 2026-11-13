@@ -111,6 +111,7 @@ class Others_Tables(Enum):
                 ("vo2_consumption", "VO2氧耗量(L/min)", " REAL "),
                 ("vco2_production", "VCO2二氧化碳产生量(L/min)", " REAL "),
                 ("rer_rq", "RER呼吸熵", " REAL "),
+                ("rer_rq_filtered", "RER呼吸熵（5点中位数）", " REAL "),
                 ("ee_energy_expenditure", "EE能量消耗(kcal/hr)", " REAL "),
                 ("ENM_temperature_num", "温度测量值(°C)", " REAL "),
                 ("ENM_humidity_num", "湿度测量值(%RH)", " REAL "),

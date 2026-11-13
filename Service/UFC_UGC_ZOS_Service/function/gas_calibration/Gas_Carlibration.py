@@ -1,5 +1,6 @@
 import abc
 import copy
+import math
 import queue
 import threading
 import time
@@ -12,6 +13,9 @@ from loguru import logger
 from Service.UFC_UGC_ZOS_Service.function.Send_Message.Send_Message import Send_Message
 from Service.UFC_UGC_ZOS_Service.function.calibration_channels import (
     get_enabled_calibration_channels,
+)
+from Service.UFC_UGC_ZOS_Service.function.gas_calibration.co2_post_command_monitor import (
+    observe_co2_after_command,
 )
 
 
@@ -1717,6 +1721,81 @@ def _log_ugc_calibration_command_result(
     return success
 
 
+def _observe_co2_after_calibration_ack(self, resolve, reject, port, phase):
+    """Log REF and M1..M8 UGC CO2 for 60 seconds after the command echo."""
+    channels = (8, *range(8))
+    calibration_config = (
+        (global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {})
+        .get("Calibration", {}) or {}
+    )
+    try:
+        interval = float(calibration_config.get("calibration_sample_interval", 1))
+    except (TypeError, ValueError):
+        interval = 1.0
+
+    def read_channel(channel):
+        self.send_message = {
+            "port": port,
+            "data": number_util.set_int_to_4_bytes_list(f"00{channel:02X}0005"),
+            "slave_id": "3",
+            "function_code": "4",
+            "timeout": 1,
+        }
+        self.send_thread.send_message = self.send_message
+        response, _ = self.send_thread.Send_no_promise()
+        if not isinstance(response, dict):
+            return None
+        for item in response.get("data", ()):
+            description = item.get("desc", "")
+            if "CO2" in description and "标准气" not in description:
+                value = self._normalize_co2_to_ppm(item.get("value"))
+                return value if value is not None and math.isfinite(value) else None
+        return None
+
+    def record_sample(channel, value, error):
+        channel_name = "REF参考气" if channel == 8 else f"M{channel + 1}"
+        observation = f"CO2={value:.4f}ppm" if value is not None else f"读取失败：{error}"
+        message = (
+            f"{phase}指令确认后观察 | {channel_name} | {observation}"
+        )
+        if value is None:
+            logger.warning(message)
+        else:
+            logger.info(message)
+        self.update_status_main_signal_gui_update.send(
+            f"{time_util.get_format_from_time(time.time())} | {message}",
+            title=self.title,
+        )
+
+    self.update_status_main_signal_gui_update.send(
+        f"{time_util.get_format_from_time(time.time())} | "
+        f"{phase}指令回包已确认，开始持续60秒读取并记录{len(channels)}路UGC CO2；"
+        "观察结束后再进入校准收尾",
+        title=self.title,
+    )
+    try:
+        counts = observe_co2_after_command(
+            channels,
+            read_channel,
+            record_sample,
+            lambda: _is_calibration_stop_requested(self),
+            duration_seconds=60,
+            interval_seconds=interval,
+        )
+    except Exception as exc:
+        reject(exc)
+        return
+    summary = ", ".join(
+        f"{'REF' if ch == 8 else f'M{ch + 1}'}={counts[ch]}点" for ch in channels
+    )
+    self.update_status_main_signal_gui_update.send(
+        f"{time_util.get_format_from_time(time.time())} | "
+        f"{phase}指令后60秒观察结束：{summary}",
+        title=self.title,
+    )
+    resolve()
+
+
 def _send_ugc_calibration_coil_v2(self, port, register, value, description, resolve, reject):
     if _is_calibration_stop_requested(self):
         reject("stop")
@@ -1995,7 +2074,7 @@ def _patched_zero_cyclic_sampling_of_ugc_carbon_sensor(self, resolve, reject, po
         ):
             reject("UGC零点标定指令响应不匹配")
             return
-        resolve()
+        _observe_co2_after_calibration_ack(self, resolve, reject, port, "CO2校零")
 
     def handle_error(error):
         _log_ugc_calibration_command_result(
@@ -2201,7 +2280,7 @@ def _patched_range_cyclic_sampling_of_ugc_carbon_sensor(self, resolve, reject, p
         ):
             reject("UGC Span标定指令响应不匹配")
             return
-        resolve()
+        _observe_co2_after_calibration_ack(self, resolve, reject, port, "CO2 Span")
 
     def handle_error(error):
         _log_ugc_calibration_command_result(

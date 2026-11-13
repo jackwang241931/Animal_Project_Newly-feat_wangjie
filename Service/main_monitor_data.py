@@ -39,6 +39,8 @@ from public.function.cage_control_commands import build_cage_control_command
 from public.function.Monitor_data_storage.DataStorage import StorageResult, store_data_with_result, DataItem
 from public.function.Monitor_data_storage.metabolism import (
     METABOLISM_COLUMNS,
+    RER_FILTERED_COLUMN,
+    RerMedianFilter,
     adjust_reference_co2,
     calculate_epoch_metabolism,
 )
@@ -2788,6 +2790,7 @@ class LightingScheduleThread(QThread):
 
 
 lighting_schedule_thread: LightingScheduleThread = None
+_rer_filter = RerMedianFilter(window_size=5)
 # 发送报文线程
 send_thread :Send_thread= None
 add_message_thread:Add_message_thread = None
@@ -3064,6 +3067,10 @@ def barrier_action():
     })
     for column_name, description in METABOLISM_COLUMNS:
         store_Datas.append({'desc': description, 'value': metabolism_values[column_name]})
+    store_Datas.append({
+        'desc': RER_FILTERED_COLUMN[1],
+        'value': _rer_filter.update(mouse_cage_number, metabolism_values['rer_rq']),
+    })
 
     # 本笼自己的环境/红外/称重类数据，参考笼和普通笼都应写入总表
     temp_values = results.get(f'MouseInfrared_data_cage_{mouse_cage_number}__tmp_hs_max', None)
@@ -3328,6 +3335,7 @@ def start():
     total_messages_processed = 1
     _reset_collection_sync_signals()
     _reset_weight_window_assembler()
+    _rer_filter.reset()
     # 当前鼠笼号列表的下标 参考气的下标为None 注意区分
     global_setting.set_setting("cage_number_list_index", None)
     # 通道

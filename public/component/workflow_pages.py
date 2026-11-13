@@ -126,7 +126,7 @@ COMPARE_METRIC_DEFINITIONS = (
     ("跑轮", ("ENM_running_wheel_num", "running_wheel_num", "running_wheel_rotations", "跑轮", "跑轮圈数")),
     ("VO₂ 氧耗量（L/min）", ("vo2_consumption", "VO2_L_min", "VO2_ml_min", "VO2", "vo2")),
     ("VCO₂ 二氧化碳产生量（L/min）", ("vco2_production", "VCO2_L_min", "VCO2_ml_min", "VCO2", "vco2")),
-    ("RER 呼吸熵", ("rer_rq", "RER", "RQ", "respiratory_exchange_ratio")),
+    ("RER 呼吸熵", ("rer_rq_filtered", "rer_rq", "RER", "RQ", "respiratory_exchange_ratio")),
     ("EE 能量消耗（kcal/hr）", ("ee_energy_expenditure", "EE_kcal_hr", "EE", "energy_expenditure")),
 )
 COMPARE_METRIC_LABELS = [label for label, _aliases in COMPARE_METRIC_DEFINITIONS]
@@ -6138,7 +6138,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
             "behavior": ("behavior", "behavior_label", "action", "行为"),
         }
         rer_value = self._latest_measurement_from_mapping(
-            measurements, "rer_rq", "RER", "RQ", "respiratory_exchange_ratio"
+            measurements, "rer_rq_filtered", "rer_rq", "RER", "RQ", "respiratory_exchange_ratio"
         )
         values = {
             "weight": self._bio_value_text(self._latest_measurement_from_mapping(measurements, *aliases["weight"]), " g"),

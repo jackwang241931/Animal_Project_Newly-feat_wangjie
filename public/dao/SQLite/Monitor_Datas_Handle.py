@@ -496,6 +496,7 @@ class Monitor_Datas_Handle():
             ("vo2_consumption", "VO2氧耗量(L/min)"),
             ("vco2_production", "VCO2二氧化碳产生量(L/min)"),
             ("rer_rq", "RER呼吸熵"),
+            ("rer_rq_filtered", "RER呼吸熵（5点中位数）"),
             ("ee_energy_expenditure", "EE能量消耗(kcal/hr)"),
         )
         for cage_number in [-1, reference_cage_number] + list(gids):

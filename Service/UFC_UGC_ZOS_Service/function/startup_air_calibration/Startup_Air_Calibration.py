@@ -213,9 +213,9 @@ class Startup_Air_Calibration:
     def _normalize_target_points():
         calibration_config = global_setting.get_setting("UFC_UGC_ZOS_config", {}).get("Calibration", {})
         try:
-            target_points = int(float(calibration_config.get("startup_air_calibration_target_points", 120)))
+            target_points = int(float(calibration_config.get("startup_air_calibration_target_points", 25)))
         except Exception:
-            target_points = 120
+            target_points = 25
         return max(target_points, 1)
 
     @staticmethod
@@ -286,7 +286,9 @@ class Startup_Air_Calibration:
         """Poll REF first so each cage CO2 sample has a current-cycle peer."""
         channels = list(channels or [])
         reference_channels = [channel for channel in channels if int(channel) == 8]
-        other_channels = [channel for channel in channels if int(channel) != 8]
+        other_channels = sorted(
+            (channel for channel in channels if int(channel) != 8), key=int
+        )
         return reference_channels + other_channels
 
     def _backup_calibration_config(self, handler, module, snapshot_label):
@@ -346,6 +348,8 @@ class Startup_Air_Calibration:
         continued_handler = self._pending_full_o2_handler
         self._pending_full_o2_handler = None
         if continued_handler is not None:
+            # Keep the Span samples in the v5 handler so Air can fit the same
+            # two-point calibration; starting a new handler here would lose them.
             status = continued_handler.get_status()
             if not status.get("is_active") or not status.get("need_air"):
                 raise RuntimeError("O2 Span校准状态已失效，无法继续完整Air空气校准")

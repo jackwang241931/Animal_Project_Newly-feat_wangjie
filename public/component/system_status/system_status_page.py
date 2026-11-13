@@ -40,7 +40,7 @@ _VCO2_ALIASES = (
     "vco2_production", "VCO2_L_min", "VCO2_ml_min", "VCO2", "vco2",
     "VCO2二氧化碳产率", "二氧化碳产率", "二氧化碳产生速率",
 )
-_RER_ALIASES = ("rer_rq", "RER", "RQ", "respiratory_exchange_ratio", "呼吸熵", "呼吸商")
+_RER_ALIASES = ("rer_rq_filtered", "rer_rq", "RER", "RQ", "respiratory_exchange_ratio", "呼吸熵", "呼吸商")
 _EE_ALIASES = (
     "ee_energy_expenditure", "EE_kcal_hr", "EE", "energy_expenditure",
     "能量消耗", "产热", "热量消耗",

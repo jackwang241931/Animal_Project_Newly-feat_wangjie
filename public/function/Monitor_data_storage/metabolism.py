@@ -6,6 +6,8 @@ Missing or non-physical inputs must not become a plausible zero result.
 """
 
 import math
+import statistics
+from collections import defaultdict, deque
 from collections.abc import Mapping
 
 
@@ -15,6 +17,29 @@ METABOLISM_COLUMNS = (
     ("rer_rq", "RER呼吸熵"),
     ("ee_energy_expenditure", "EE能量消耗(kcal/hr)"),
 )
+RER_FILTERED_COLUMN = ("rer_rq_filtered", "RER呼吸熵（5点中位数）")
+
+
+class RerMedianFilter:
+    """Smooth RER per cage without changing the original calculated value."""
+
+    def __init__(self, window_size=5):
+        if window_size < 1 or window_size % 2 == 0:
+            raise ValueError("window_size must be a positive odd number")
+        self._window_size = window_size
+        self._windows = defaultdict(lambda: deque(maxlen=self._window_size))
+
+    def reset(self):
+        self._windows.clear()
+
+    def update(self, cage_number, raw_rer):
+        value = _number(raw_rer)
+        if value is None:
+            self._windows.pop(cage_number, None)
+            return None
+        window = self._windows[cage_number]
+        window.append(value)
+        return float(statistics.median(window))
 
 
 def _number(value):

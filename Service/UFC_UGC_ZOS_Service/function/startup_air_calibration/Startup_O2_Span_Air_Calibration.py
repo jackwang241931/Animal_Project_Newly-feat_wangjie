@@ -119,8 +119,10 @@ class Startup_O2_Span_Air_Calibration:
             value = float(raw)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Span标准气氧浓度无效：{raw!r}") from exc
-        if not 15.0 <= value <= 25.0:
-            raise ValueError(f"Span标准气氧浓度必须在15.0%到25.0%之间，当前为{value}%")
+        if not 15.0 <= value < 20.93:
+            raise ValueError(
+                f"Span标准气氧浓度必须低于空气参考值20.93%且不低于15.0%，当前为{value}%"
+            )
         return value
 
     @staticmethod
@@ -129,7 +131,11 @@ class Startup_O2_Span_Air_Calibration:
 
     @staticmethod
     def _get_active_channels():
-        return get_enabled_calibration_channels()
+        # The calibration protocol scans REF before M1..M8 in both Span and Air.
+        channels = get_enabled_calibration_channels()
+        return [channel for channel in channels if int(channel) == 8] + sorted(
+            (channel for channel in channels if int(channel) != 8), key=int
+        )
 
     @staticmethod
     def _extract_value(items, predicate):
