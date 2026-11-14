@@ -121,8 +121,8 @@ COMPARE_METRIC_DEFINITIONS = (
     ("称重（g）", ("WM_weight_num", "weight_num", "body_weight", "weight", "称重", "重量")),
     ("饮食（g）", ("DWM_weight_num", "food_num", "food", "cumulative_food_amount", "饮食", "食物", "摄食")),
     ("体温（°C）", ("temperature_num", "cage_inside_temperature", "body_temperature", "core_body_temperature", "体温", "温度")),
-    ("氧气（%）", ("oxygen_num", "o2in_concentration", "O2", "O₂", "氧气", "氧气(%)")),
-    ("二氧化碳（ppm）", ("CO2_num", "co2in_concentration", "CO2", "CO₂", "二氧化碳")),
+    ("氧气（%）", ("ZOS_oxygen_num", "氧浓度(%)")),
+    ("二氧化碳（ppm）", ("UGC_air_pressure", "拟合后CO2")),
     ("跑轮", ("ENM_running_wheel_num", "running_wheel_num", "running_wheel_rotations", "跑轮", "跑轮圈数")),
     ("VO₂ 氧耗量（L/min）", ("vo2_consumption", "VO2_L_min", "VO2_ml_min", "VO2", "vo2")),
     ("VCO₂ 二氧化碳产生量（L/min）", ("vco2_production", "VCO2_L_min", "VCO2_ml_min", "VCO2", "vco2")),
@@ -3040,27 +3040,9 @@ class DualAxisChart(QWidget):
         return self.rect().adjusted(72, 38, -72, -bottom_margin)
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt API
-        if not self._full_x_range or not self._view_x_range:
-            event.ignore()
-            return
-        delta = event.angleDelta().y()
-        if not delta:
-            event.ignore()
-            return
-        rect = self._plot_rect()
-        if not rect.contains(event.position().toPoint()):
-            event.ignore()
-            return
-        factor = 0.72 if delta > 0 else 1.0 / 0.72
-        view_low, view_high = self._view_x_range
-        center_ratio = max(0.0, min(1.0, (event.position().x() - rect.left()) / max(rect.width(), 1)))
-        center = view_low + center_ratio * (view_high - view_low)
-        span = (view_high - view_low) * factor
-        self._view_x_range = self._clamp_view(center - span * center_ratio, center + span * (1.0 - center_ratio))
-        self._detail_mode = self._view_x_range != self._full_x_range
-        self.update()
-        self._emit_viewport()
-        event.accept()
+        # Let the surrounding scroll area handle the wheel. The comparison
+        # chart should not silently narrow its time window while scrolling.
+        event.ignore()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
         if event.button() == Qt.MouseButton.LeftButton and self._view_x_range:
@@ -4690,7 +4672,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
         chart_title = QLabel("对比曲线（近 1 小时 · 左右双轴）"); chart_title.setProperty("title", True); chart_layout.addWidget(chart_title)
         chart_hint = QLabel("左轴使用蓝色，右轴使用橙色；只有左右通道都选中并存在真实采集数据时才绘制曲线。")
         chart_title.setText("对比曲线（所选实验全部数据 · 左右双轴）")
-        chart_hint.setText("实时实验显示最近 1 小时真实采集数据；滚轮放大/缩小，按住鼠标左键拖动查看。历史实验显示所选实验数据。")
+        chart_hint.setText("实时实验显示最近 1 小时真实采集数据；历史实验显示所选实验数据。")
         chart_hint.setProperty("hint", True); chart_hint.setWordWrap(True); chart_layout.addWidget(chart_hint)
         export_row = QHBoxLayout()
         export_row.addStretch(1)

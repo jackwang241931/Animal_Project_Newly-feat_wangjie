@@ -351,19 +351,11 @@ COMPARISON_FIELD_ALIASES = {
     ),
     "oxygen": (
         "氧浓度(%)",
-        "干基氧浓度(%)",
-        "O2out浓度",
-        "氧气（%）",
-        "oxygen_num",
-        "dry_basis_oxygen_num",
+        "ZOS_oxygen_num",
     ),
     "co2": (
-        "对齐后CO2",
-        "气压补偿后CO2",
-        "CO2out浓度",
-        "CO2in浓度",
-        "二氧化碳（ppm）",
-        "CO2_num",
+        "拟合后CO2",
+        "UGC_air_pressure",
     ),
 }
 
