@@ -400,6 +400,50 @@ class StartupCompletionContractTests(unittest.TestCase):
         self.assertIn("not stop_backend_completed", quit_source)
         self.assertIn("完整实验停止流程已完成", quit_source)
 
+    def test_titlebar_close_requires_confirmation_before_stopping_experiment(self):
+        main_window_path = PROJECT_ROOT / "index" / "MainWindow_index.py"
+        close_method = _class_method(main_window_path, "MainWindow_Index", "closeEvent")
+        close_module = ast.fix_missing_locations(ast.Module(body=[close_method], type_ignores=[]))
+        buttons = SimpleNamespace(Yes=1, No=2)
+        question = Mock(return_value=buttons.No)
+        states = SimpleNamespace(RUNNING="running", STOPPING="stopping")
+        namespace = {
+            "QMessageBox": SimpleNamespace(StandardButton=buttons, question=question),
+            "ExperimentRunState": states,
+        }
+        exec(compile(close_module, str(main_window_path), "exec"), namespace)
+        close_event_handler = namespace["closeEvent"]
+
+        window = SimpleNamespace(
+            _close_without_confirmation=False,
+            _close_after_stop=False,
+            workflow_run_state=states.RUNNING,
+            _experiment_needs_stop_before_close=Mock(return_value=True),
+            _prepare_close_stop_display=Mock(),
+            open_windows=[],
+            setEnabled=Mock(),
+        )
+        window.stop_experiment = Mock(
+            side_effect=lambda: setattr(window, "workflow_run_state", states.STOPPING)
+        )
+        close_event = Mock()
+
+        close_event_handler(window, close_event)
+
+        window.stop_experiment.assert_not_called()
+        window._prepare_close_stop_display.assert_not_called()
+        self.assertFalse(window._close_after_stop)
+        close_event.ignore.assert_called_once_with()
+
+        close_event.reset_mock()
+        question.return_value = buttons.Yes
+        close_event_handler(window, close_event)
+
+        window.stop_experiment.assert_called_once_with()
+        self.assertTrue(window._close_after_stop)
+        window.setEnabled.assert_called_once_with(False)
+        close_event.ignore.assert_called_once_with()
+
     def test_stop_backend_warning_still_starts_archive_after_grace(self):
         from index.MainWindow_index import MainWindow_Index
         from public.system_health import ExperimentRunState

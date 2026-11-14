@@ -870,6 +870,16 @@ class MainWindow_Index(ThemedWindow):
             return
 
         if self.workflow_run_state == ExperimentRunState.STOPPING:
+            reply = QMessageBox.question(
+                self,
+                "确认退出程序",
+                "实验正在停止并保存数据。确定在流程完成后关闭程序吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
             self._prepare_close_stop_display()
             self._close_after_stop = True
             self.setEnabled(False)
@@ -881,6 +891,16 @@ class MainWindow_Index(ThemedWindow):
         # Keep the window alive until the ordinary stop, archive, and backend
         # acknowledgements have all completed; the stop finalizer will close it.
         if self._experiment_needs_stop_before_close():
+            reply = QMessageBox.question(
+                self,
+                "确认停止实验并退出",
+                "实验正在运行。确定停止采集、保存数据并在流程完成后关闭程序吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
             self._prepare_close_stop_display()
             self._close_after_stop = True
             self.stop_experiment()
