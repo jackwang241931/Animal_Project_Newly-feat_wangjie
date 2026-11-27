@@ -223,11 +223,33 @@ def _raw_save_interval_seconds():
     return float(_deep_camera_config().get("raw_save_interval_seconds", 1.0))
 
 
-def _color_jpg_size():
+def _color_jpg_dimensions():
+    config = _deep_camera_config()
     try:
-        return max(int(float(_deep_camera_config().get("color_jpg_size", 640) or 640)), 1)
-    except Exception:
-        return 640
+        width = max(int(float(config.get("color_jpg_width", config.get("color_jpg_size", 640)) or 640)), 1)
+        height = max(int(float(config.get("color_jpg_height", 360) or 360)), 1)
+    except (TypeError, ValueError):
+        return 640, 360
+    return width, height
+
+
+def _fit_capture_frame(image, width, height):
+    """Keep software frames at the configured size if a UVC device ignores the request."""
+    source_height, source_width = image.shape[:2]
+    if (source_width, source_height) == (width, height):
+        return image
+    scale = min(width / source_width, height / source_height)
+    scaled_width = max(1, min(width, round(source_width * scale)))
+    scaled_height = max(1, min(height, round(source_height * scale)))
+    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    resized = cv2.resize(image, (scaled_width, scaled_height), interpolation=interpolation)
+    left = (width - scaled_width) // 2
+    right = width - scaled_width - left
+    top = (height - scaled_height) // 2
+    bottom = height - scaled_height - top
+    return cv2.copyMakeBorder(
+        resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=0
+    )
 
 
 def _color_jpg_quality():
@@ -248,8 +270,8 @@ def _video_recorder_config():
         ffmpeg_path=str(config.get("ffmpeg_path", "") or ""),
         output_dir_name=str(config.get("video_dir", "video") or "video"),
         fps=float(config.get("video_fps", 10) or 10),
-        width=int(float(config.get("video_width", 480) or 480)),
-        height=int(float(config.get("video_height", 270) or 270)),
+        width=int(float(config.get("video_width", 640) or 640)),
+        height=int(float(config.get("video_height", 360) or 360)),
         bitrate_kbps=int(float(config.get("video_bitrate_kbps", 100) or 100)),
         maxrate_kbps=int(float(config.get("video_maxrate_kbps", 120) or 120)),
         bufsize_kbps=int(float(config.get("video_bufsize_kbps", 240) or 240)),
@@ -469,9 +491,9 @@ class SaveRawFrameThread(MyQThread):
 
         file_lock = file_locks.setdefault(output_path, threading.Lock())
         with file_lock:
-            target_size = _color_jpg_size()
+            target_size = _color_jpg_dimensions()
             quality = _color_jpg_quality()
-            frame_to_save = cv2.resize(frame, (target_size, target_size), interpolation=cv2.INTER_AREA)
+            frame_to_save = cv2.resize(frame, target_size, interpolation=cv2.INTER_AREA)
             ok, encoded = cv2.imencode(".jpg", frame_to_save, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
             if not ok:
                 logger.error(f"deep_camera encode color jpg failed: {output_path}")
@@ -541,8 +563,9 @@ class UVCCameraProcessor(MyQThread):
         self.path = path
         self.capture = None
         self.fps = 30
-        self.frame_width = 1280
-        self.frame_height = 720
+        deep_config = _deep_camera_config()
+        self.frame_width = max(int(float(deep_config.get("capture_width", 640) or 640)), 1)
+        self.frame_height = max(int(float(deep_config.get("capture_height", 360) or 360)), 1)
         self.frame_id = 0
         self.camera_session_id = 0
         self.last_raw_save_time = 0.0
@@ -915,6 +938,9 @@ class UVCCameraProcessor(MyQThread):
             self._handle_capture_read_failure("empty frame")
             return
 
+        color_image = _fit_capture_frame(
+            color_image, self.frame_width, self.frame_height
+        )
         timestamp = time.time()
         capture_monotonic_ns = time.monotonic_ns()
         self.consecutive_read_failures = 0
