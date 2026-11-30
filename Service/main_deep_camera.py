@@ -227,9 +227,9 @@ def _color_jpg_dimensions():
     config = _deep_camera_config()
     try:
         width = max(int(float(config.get("color_jpg_width", config.get("color_jpg_size", 640)) or 640)), 1)
-        height = max(int(float(config.get("color_jpg_height", 360) or 360)), 1)
+        height = max(int(float(config.get("color_jpg_height", 480) or 480)), 1)
     except (TypeError, ValueError):
-        return 640, 360
+        return 640, 480
     return width, height
 
 
@@ -271,7 +271,7 @@ def _video_recorder_config():
         output_dir_name=str(config.get("video_dir", "video") or "video"),
         fps=float(config.get("video_fps", 10) or 10),
         width=int(float(config.get("video_width", 640) or 640)),
-        height=int(float(config.get("video_height", 360) or 360)),
+        height=int(float(config.get("video_height", 480) or 480)),
         bitrate_kbps=int(float(config.get("video_bitrate_kbps", 100) or 100)),
         maxrate_kbps=int(float(config.get("video_maxrate_kbps", 120) or 120)),
         bufsize_kbps=int(float(config.get("video_bufsize_kbps", 240) or 240)),
@@ -565,7 +565,7 @@ class UVCCameraProcessor(MyQThread):
         self.fps = 30
         deep_config = _deep_camera_config()
         self.frame_width = max(int(float(deep_config.get("capture_width", 640) or 640)), 1)
-        self.frame_height = max(int(float(deep_config.get("capture_height", 360) or 360)), 1)
+        self.frame_height = max(int(float(deep_config.get("capture_height", 480) or 480)), 1)
         self.frame_id = 0
         self.camera_session_id = 0
         self.last_raw_save_time = 0.0

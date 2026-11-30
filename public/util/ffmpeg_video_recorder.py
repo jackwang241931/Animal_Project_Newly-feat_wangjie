@@ -20,8 +20,8 @@ class FFmpegVideoRecorderConfig:
     ffmpeg_path: str = ""
     output_dir_name: str = "video"
     fps: float = 10.0
-    width: int = 480
-    height: int = 270
+    width: int = 640
+    height: int = 480
     bitrate_kbps: int = 100
     maxrate_kbps: int = 120
     bufsize_kbps: int = 240
