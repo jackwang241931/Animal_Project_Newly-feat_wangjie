@@ -14,6 +14,7 @@ from public.util.folder_util import folder_util
 from public.util.json_util import json_util
 from public.util.time_util import time_util
 from public.util.uvc_camera_util import (
+    align_camera_logical_indices_to_cages,
     assign_logical_camera_indices,
     camera_config_identity,
     camera_logical_index,
@@ -353,7 +354,9 @@ class deep_camera_config_dialog(QDialog):
         super().closeEvent(event)
 
     def ok_func(self):
-        choose_data = [item for item in self.camera_series_choose_list if item is not None]
+        choose_data = align_camera_logical_indices_to_cages(
+            item for item in self.camera_series_choose_list if item is not None
+        )
         config_file_path = f"./{global_setting.get_setting('camera_config')['DEEP_CAMERA']['camera_to_mouse_cage_number_file_name']}"
         json_util.store_json_from_dict_list(filename=config_file_path, data=choose_data)
 

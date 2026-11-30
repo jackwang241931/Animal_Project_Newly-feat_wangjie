@@ -179,11 +179,6 @@ def assign_logical_camera_indices(
     saved_cameras: Iterable[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     saved_items = [dict(item) for item in saved_cameras if isinstance(item, dict)]
-    reserved_indices = {
-        logical_index
-        for item in saved_items
-        if (logical_index := camera_logical_index(item)) is not None
-    }
     saved_by_identity = {
         identity: item
         for item in saved_items
@@ -206,21 +201,45 @@ def assign_logical_camera_indices(
         if saved is None:
             saved = legacy_by_device_index.get(int(camera.get("device_index", -1)))
         logical_index = camera_logical_index(saved)
-        if logical_index is None or logical_index in assigned_indices:
+        if logical_index is None or not 1 <= logical_index <= 8 or logical_index in assigned_indices:
             pending.append(camera)
             continue
         assigned_indices.add(logical_index)
         result.append(set_camera_logical_index(camera, logical_index))
 
-    next_index = max(reserved_indices | assigned_indices, default=-1) + 1
+    next_index = 1
     for camera in pending:
-        while next_index in reserved_indices or next_index in assigned_indices:
+        while next_index in assigned_indices:
             next_index += 1
         assigned_indices.add(next_index)
         result.append(set_camera_logical_index(camera, next_index))
         next_index += 1
 
     result.sort(key=lambda item: int(item["logical_index"]))
+    return result
+
+
+def align_camera_logical_indices_to_cages(
+    cameras: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Number configured cameras by cage while retaining each physical device path."""
+    result = []
+    for item in cameras:
+        if not isinstance(item, dict):
+            continue
+        camera = dict(item)
+        try:
+            cage = int(camera.get("mouse_cage_number"))
+        except (TypeError, ValueError):
+            cage = None
+        if (
+            cage is not None
+            and 1 <= cage <= 8
+            and camera_device_path(camera)
+            and camera_logical_index(camera) != cage
+        ):
+            camera = set_camera_logical_index(camera, cage)
+        result.append(camera)
     return result
 
 

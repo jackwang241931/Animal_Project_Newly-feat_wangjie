@@ -34,6 +34,7 @@ from public.util.project_paths import resolve_project_path
 from public.util.shared_video_frames import shared_video_frame_store
 from public.util.time_util import time_util
 from public.util.uvc_camera_util import (
+    align_camera_logical_indices_to_cages,
     camera_config_identity,
     camera_logical_index,
     enumerate_uvc_cameras,
@@ -1175,6 +1176,17 @@ def init_camera_and_image_handle_thread(serials):
     serials = serials if isinstance(serials, list) else []
     setting = global_setting.get_setting("experiment_setting", None)
     serials = filter_camera_mappings(serials, setting, "behavior")
+    normalized_serials = align_camera_logical_indices_to_cages(serials)
+    for original, normalized in zip(serials, normalized_serials):
+        original_index = camera_logical_index(original)
+        normalized_index = camera_logical_index(normalized)
+        if original_index != normalized_index:
+            logger.warning(
+                f"deep camera logical index reassigned for cage "
+                f"{normalized.get('mouse_cage_number')}: "
+                f"{original_index} -> {normalized_index}"
+            )
+    serials = normalized_serials
     camera_nums = len(serials)
     camera_config_temp = _camera_config()
     camera_config_temp["DEEP_CAMERA"]["nums"] = camera_nums
