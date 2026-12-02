@@ -38,6 +38,7 @@ from public.component.workflow_pages import (
     MachineVisionPage,
 )
 from public.component.workflow_shell import WorkflowShell, resolve_legacy_workflow_step
+from public.component.historical_monitor_data import HistoricalMonitorSource
 from public.component.dialog.custom.calibration_detail_Dialog import CalibrationDialog
 from public.component.dialog.custom.loading_dialog_seconds import AnimatedLoadingDialog
 from public.component.mask.LoadingMask import LoadingContext
@@ -792,8 +793,13 @@ class MainWindow_Index(ThemedWindow):
                 logger.exception(f"退出时清理 {name} 失败: {error}")
                 success = False
 
-        # The module-level queue reader is shared by the workflow page and
-        # must be stopped before this window is released.
+        # Historical imports continue across page navigation, but must finish
+        # or acknowledge cancellation before their Qt owner is released.
+        analysis_page = getattr(self, "data_analysis_page", None)
+        if analysis_page is not None and not analysis_page.shutdown_background_tasks(timeout_ms):
+            logger.error("历史数据加载线程未能在退出前结束")
+            success = False
+        # The module-level queue reader is shared by the workflow page.
         if not stop_main_window_queue_thread(timeout_ms=timeout_ms):
             success = False
         self._shutdown_prepared_success = success
@@ -2253,7 +2259,7 @@ class MainWindow_Index(ThemedWindow):
             widget = self.tab_widget.widget(0)
             self.tab_widget.removeTab(0)
             if widget is not None:
-                stop_refresh = getattr(widget, "stop_refresh", None)
+                stop_refresh = getattr(widget, "shutdown_background_tasks", None) or getattr(widget, "stop_refresh", None)
                 if callable(stop_refresh):
                     stop_refresh()
                 widget.deleteLater()
@@ -2391,10 +2397,18 @@ class MainWindow_Index(ThemedWindow):
         self._show_workflow_page(page, 3)
         QTimer.singleShot(0, self._hide_legacy_module_windows)
 
+    def _history_data_source(self):
+        source = getattr(self, "_shared_historical_monitor_source", None)
+        if source is None:
+            source = HistoricalMonitorSource(self)
+            self._shared_historical_monitor_source = source
+        return source
+
     def show_data_view_page(self):
         page = self._cached_workflow_page("data_view_page")
         if page is None:
             page = DataViewPage(
+                historical_source=self._history_data_source(),
                 context_provider=self._system_status_context,
                 health_source=self._system_health_view,
                 parent=self.tab_widget,
@@ -2417,6 +2431,7 @@ class MainWindow_Index(ThemedWindow):
         page = self._cached_workflow_page("data_analysis_page")
         if page is None:
             page = DataAnalysisPage(
+                historical_source=self._history_data_source(),
                 context_provider=self._system_status_context,
                 health_source=self._system_health_view,
                 parent=self.tab_widget,

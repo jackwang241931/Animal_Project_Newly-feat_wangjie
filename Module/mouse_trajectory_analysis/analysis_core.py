@@ -227,12 +227,12 @@ def scan_trajectory_experiments(root: str | Path) -> list[ExperimentFile]:
     return records
 
 
-def _extract_channel(sheet_name: str) -> int | None:
+def _extract_channel(sheet_name: str, *, include_reference: bool = False) -> int | None:
     for pattern in CHANNEL_PATTERNS:
         match = pattern.search(sheet_name)
         if match is not None:
             channel = int(match.group(1))
-            return channel if 1 <= channel <= 8 else None
+            return channel if (0 if include_reference else 1) <= channel <= 8 else None
     return None
 
 
@@ -373,6 +373,7 @@ def load_monitor_workbook_bundle(
     path: str | Path,
     start_timestamp: float,
     interruption_requested: Callable[[], bool] | None = None,
+    row_observer: Callable[[int, list[str], tuple, float | None], None] | None = None,
 ) -> tuple[dict[int, dict[str, ComparisonSeries]], dict[int, dict[str, object]]]:
     """Load comparison curves and each channel's final persisted Excel row.
 
@@ -380,7 +381,9 @@ def load_monitor_workbook_bundle(
     the sample time.  A metric may have more than one legacy header in older
     workbooks, so the first alias containing a numeric value is used per row.
     Returning both results from one pass keeps large historical files from
-    being scanned twice by the UI.
+    being scanned twice by the UI. An optional observer also receives complete
+    nonempty rows (including reference channel 0) for the historical data table;
+    reference rows remain excluded from the sample-channel analysis curves.
     """
 
     source_path = Path(path).expanduser().resolve()
@@ -392,7 +395,7 @@ def load_monitor_workbook_bundle(
         for sheet_name in workbook.sheetnames:
             if interruption_requested is not None and interruption_requested():
                 raise InterruptedError("Excel对比数据读取已取消")
-            channel = _extract_channel(sheet_name)
+            channel = _extract_channel(sheet_name, include_reference=row_observer is not None)
             if channel is None:
                 continue
 
@@ -420,7 +423,12 @@ def load_monitor_workbook_bundle(
             for row_number, row in enumerate(iterator, start=2):
                 if row_number % 500 == 0 and interruption_requested is not None and interruption_requested():
                     raise InterruptedError("Excel对比数据读取已取消")
+                timestamp = _parse_timestamp(_cell(row, time_index)) if time_index is not None else None
                 if any(value is not None and value != "" for value in row):
+                    if row_observer is not None:
+                        row_observer(channel, header_names, row, timestamp)
+                    if channel == 0:
+                        continue
                     latest_rows[channel] = {
                         name: _cell(row, index)
                         for index, name in enumerate(header_names)
@@ -428,7 +436,6 @@ def load_monitor_workbook_bundle(
                     }
                 if not has_comparison_fields:
                     continue
-                timestamp = _parse_timestamp(_cell(row, time_index))
                 if timestamp is None:
                     continue
                 for key, indexes in field_indexes.items():

@@ -50,6 +50,7 @@ from PyQt6.QtWidgets import (
 from public.component.analysis_export_widgets import ChartImageDialog
 from public.component.analysis_performance import extrema_preview, sleep_preview, sleep_segments
 from public.component.live_analysis_snapshot import LiveDatabaseSnapshotLoader
+from public.component.historical_monitor_data import HistoricalMonitorSource, HistoricalMonitorTable
 from public.component.table_column_selector import TableColumnSelector
 from loguru import logger
 
@@ -213,7 +214,7 @@ def _health_items(provider: Any) -> list[Mapping[str, Any]]:
 class _HistoricalWorkbookLoader(QThread):
     """Read a potentially large historical monitor workbook off the UI thread."""
 
-    loaded = pyqtSignal(int, object, float, object, object)
+    loaded = pyqtSignal(int, object, float, object, object, object)
     failed = pyqtSignal(int, object, str)
 
     def __init__(self, generation: int, cache_key: tuple[Any, ...], path: str):
@@ -227,11 +228,18 @@ class _HistoricalWorkbookLoader(QThread):
             source = Path(self.path)
             stat = source.stat()
             started = parse_experiment_time(source) or datetime.fromtimestamp(stat.st_mtime)
-            comparison, latest_rows = load_monitor_workbook_bundle(
-                source,
-                started.timestamp(),
-                self.isInterruptionRequested,
-            )
+            table = HistoricalMonitorTable(self.path)
+            with closing(sqlite3.connect(table.db_path)) as connection:
+                table.create(connection)
+                comparison, latest_rows = load_monitor_workbook_bundle(
+                    source,
+                    started.timestamp(),
+                    self.isInterruptionRequested,
+                    row_observer=lambda channel, headers, row, timestamp: table.append(
+                        connection, channel, headers, row, timestamp
+                    ),
+                )
+                table.finish(connection)
         except InterruptedError:
             return
         except Exception as error:
@@ -245,6 +253,7 @@ class _HistoricalWorkbookLoader(QThread):
                 started.timestamp(),
                 comparison,
                 latest_rows,
+                table,
             )
 
 
@@ -1491,16 +1500,22 @@ class ExperimentControlPage(_BaseWorkflowPage):
 class DataViewPage(_BaseWorkflowPage):
     """P4 automatic monitoring of the current experiment's Epoch rows."""
 
-    def __init__(self, context_provider: Any = None, health_source: Any = None, parent=None):
+    HISTORY_PAGE_SIZE = 200
+
+    def __init__(self, context_provider: Any = None, health_source: Any = None, parent=None, historical_source=None):
         self._last_export_directory: Optional[str] = None
         self._last_resolved_db_path: Optional[str] = None
+        self._historical_source = historical_source if historical_source is not None else HistoricalMonitorSource()
+        self._history_page = 0
+        self._history_render_key = None
         super().__init__(context_provider, health_source, parent)
         self._build_ui()
+        self._historical_source.changed.connect(self._history_source_changed)
         self.start_refresh()
 
     def _build_ui(self) -> None:
         _scroll, layout = self._canvas()
-        self._header(layout, "LOCAL DATA", "本地实验数据监控", "自动读取当前实验 SQLite 监测记录；没有真实记录时保持空白。")
+        self._header(layout, "LOCAL DATA", "本地实验数据监控", "实验运行时读取当前采集记录；未启动时同步显示数据分析中打开的历史实验。")
         filter_card = QFrame(); filter_card.setProperty("card", True)
         filter_box = QHBoxLayout(filter_card); filter_box.setContentsMargins(12, 10, 12, 10)
         filter_box.addWidget(QLabel("通道"))
@@ -1544,6 +1559,41 @@ class DataViewPage(_BaseWorkflowPage):
         self.fill_note.setWordWrap(True)
         self.fill_note.setProperty("hint", True); filter_box.addWidget(self.fill_note, 1)
         layout.addWidget(filter_card)
+        self.history_loading_banner = QFrame()
+        self.history_loading_banner.setObjectName("historyLoadingBanner")
+        self.history_loading_banner.setStyleSheet("""
+            QFrame#historyLoadingBanner {
+                background:#e5f2ff; border:2px solid #2389da; border-radius:10px;
+            }
+            QLabel#historyLoadingTitle {
+                color:#07589e; font-size:18px; font-weight:700; background:transparent;
+            }
+            QLabel#historyLoadingDetail {
+                color:#245e91; font-size:13px; background:transparent;
+            }
+            QProgressBar { background:#bfdfff; border:0; border-radius:4px; }
+            QProgressBar::chunk { background:#1683d8; border-radius:4px; }
+        """)
+        loading_layout = QHBoxLayout(self.history_loading_banner)
+        loading_layout.setContentsMargins(18, 14, 18, 14)
+        loading_layout.setSpacing(24)
+        loading_text = QVBoxLayout()
+        loading_title = QLabel("数据正在加载中，请稍候…")
+        loading_title.setObjectName("historyLoadingTitle")
+        loading_title.setWordWrap(True)
+        loading_detail = QLabel("正在读取历史实验文件，完成后将自动显示数据。")
+        loading_detail.setObjectName("historyLoadingDetail")
+        loading_detail.setWordWrap(True)
+        loading_text.addWidget(loading_title)
+        loading_text.addWidget(loading_detail)
+        loading_layout.addLayout(loading_text, 1)
+        self.history_loading_progress = QProgressBar()
+        self.history_loading_progress.setRange(0, 1)
+        self.history_loading_progress.setTextVisible(False)
+        self.history_loading_progress.setFixedWidth(200)
+        loading_layout.addWidget(self.history_loading_progress)
+        layout.addWidget(self.history_loading_banner)
+        self.history_loading_banner.hide()
         self.status_label = QLabel("暂无本地数据"); self.status_label.setProperty("hint", True); layout.addWidget(self.status_label)
         self.status_label.setWordWrap(True)
         self.table = QTableWidget(0, 0); self.table.setAlternatingRowColors(False); self.table.setSortingEnabled(True)
@@ -1552,6 +1602,19 @@ class DataViewPage(_BaseWorkflowPage):
         self.column_selector = TableColumnSelector(self.table, filter_card)
         filter_box.insertWidget(filter_box.indexOf(self.export_button), self.column_selector)
         layout.addWidget(self.table, 1)
+        self.history_pager = QFrame()
+        pager = QHBoxLayout(self.history_pager)
+        self.history_previous = QPushButton("上一页")
+        self.history_next = QPushButton("下一页")
+        self.history_page_label = QLabel()
+        self.history_previous.clicked.connect(lambda: self._change_history_page(-1))
+        self.history_next.clicked.connect(lambda: self._change_history_page(1))
+        pager.addStretch()
+        pager.addWidget(self.history_previous)
+        pager.addWidget(self.history_page_label)
+        pager.addWidget(self.history_next)
+        layout.addWidget(self.history_pager)
+        self.history_pager.hide()
         self._pending_table_restore = None
         self._table_restore_timer = QTimer(self)
         self._table_restore_timer.setSingleShot(True)
@@ -1575,6 +1638,7 @@ class DataViewPage(_BaseWorkflowPage):
             self.table.setCurrentCell(-1, -1)
 
     def _select_channel_filter(self, channel: int) -> None:
+        self._history_page = 0
         self._selected_channel_filter = channel
         for button in self.channel_filter_buttons:
             button.setChecked(self.channel_filter_group.id(button) == channel)
@@ -1582,6 +1646,62 @@ class DataViewPage(_BaseWorkflowPage):
         self.channel_filter.setCurrentIndex(self.channel_filter.findData(channel))
         self.channel_filter.blockSignals(False)
         self.refresh()
+
+    def _history_source_changed(self) -> None:
+        self._history_page = 0
+        self._history_render_key = None
+        self.refresh()
+
+    def _change_history_page(self, delta: int) -> None:
+        self._history_page = max(0, self._history_page + delta)
+        self.refresh()
+
+    def _showing_history(self) -> bool:
+        context = _provider_value(self._context_provider)
+        # No imported rows may replace acquisition data after experiment start,
+        # including the stopping and failed-stop states.
+        return (
+            context.get("experiment_status") in {"not_started", "configuring"}
+            and self._historical_source.phase != "idle"
+        )
+
+    def _history_rows(self):
+        source = self._historical_source
+        table = source.table
+        if source.phase != "ready" or table is None:
+            self.history_pager.hide()
+            self.table.clear()
+            self.table.setRowCount(0)
+            self.table.setColumnCount(0)
+            self.column_selector.sync_columns()
+            self.export_button.setEnabled(False)
+            if source.phase == "failed":
+                self.status_label.setText(f"历史数据加载失败：{source.error}；数据源：{source.path}")
+            else:
+                self.status_label.setText(f"数据正在加载中，请稍候… 数据源：{source.path}")
+            self.refreshed.emit()
+            return None
+        selected = self._selected_channel_filter
+        total = table.count(selected)
+        pages = max(1, math.ceil(total / self.HISTORY_PAGE_SIZE))
+        self._history_page = min(self._history_page, pages - 1)
+        key = (id(table), selected, self._history_page)
+        self.history_previous.setEnabled(self._history_page > 0)
+        self.history_next.setEnabled(self._history_page + 1 < pages)
+        self.history_page_label.setText(f"第 {self._history_page + 1} / {pages} 页，共 {total} 条")
+        self.history_pager.setVisible(True)
+        self.fill_note.setText("历史数据已全部加载；分页查看全部记录，导出当前筛选的全部历史数据。")
+        self.export_button.setEnabled(total > 0)
+        self.status_label.setText(
+            f"历史数据加载完成，共 {table.count()} 条；当前筛选：{self._channel_filter_label(selected)}，"
+            f"共 {total} 条；数据源：{source.path}"
+        )
+        if key == self._history_render_key:
+            self.refreshed.emit()
+            return None
+        rows = list(table.rows(selected, limit=self.HISTORY_PAGE_SIZE, offset=self._history_page * self.HISTORY_PAGE_SIZE))
+        self._history_render_key = key
+        return table.headers, rows
 
     @staticmethod
     def _channel_filter_label(channel: Optional[int]) -> str:
@@ -1976,15 +2096,57 @@ class DataViewPage(_BaseWorkflowPage):
         if pending is not None:
             self._restore_table_anchor(*pending)
 
+    def _display_monitor_rows(self, headers, rows) -> None:
+        anchor = self._capture_table_anchor()
+        self.table.setSortingEnabled(False)
+        self.table.clearSelection()
+        self.table.setCurrentCell(-1, -1)
+        self.table.clear()
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        self.table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            highlight_error = self._row_has_remark_error(headers, row)
+            background = self.table.palette().alternateBase() if self._stable_row_band(row) else self.table.palette().base()
+            for c, value in enumerate(row):
+                item = QTableWidgetItem(self._monitor_cell_text(headers[c], value))
+                item.setBackground(background)
+                if highlight_error:
+                    item.setForeground(QBrush(QColor(255, 0, 0)))
+                self.table.setItem(r, c, item)
+        self.column_selector.sync_columns()
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self.table.setSortingEnabled(True)
+        self._queue_table_anchor_restore(*anchor)
+
+    @staticmethod
+    def _monitor_cell_text(header, value) -> str:
+        header = str(header).strip().lower()
+        if header in {"remarks", "remark", "备注"} or "备注" in header:
+            return "" if value is None or (isinstance(value, str) and value.strip().lower() in {"", "none", "null"}) else str(value)
+        return _text(value, "None")
+
     def refresh(self) -> None:
-        (
-            anchor_signature,
-            previous_vertical_scroll_value,
-            previous_horizontal_scroll_value,
-            anchor_pixel_offset,
-            was_at_top,
-            was_at_bottom,
-        ) = self._capture_table_anchor()
+        showing_history = self._showing_history()
+        loading_history = showing_history and self._historical_source.phase == "loading"
+        self.history_loading_banner.setVisible(loading_history)
+        if loading_history != (self.history_loading_progress.maximum() == 0):
+            self.history_loading_progress.setRange(0, 0 if loading_history else 1)
+        if showing_history:
+            try:
+                result = self._history_rows()
+                if result is not None:
+                    self._display_monitor_rows(*result)
+                    self.refreshed.emit()
+            except (OSError, sqlite3.Error, ValueError) as error:
+                self._history_render_key = None
+                self.status_label.setText(f"历史数据读取失败：{error}")
+            return
+        self._history_render_key = None
+        self.history_pager.hide()
+        self.export_button.setEnabled(True)
+        self.fill_note.setText("每 2 秒自动刷新；VO₂、VCO₂、RER、EE 只在参考气与样本数据有效时计算。")
         db_path = self._db_path()
         if not db_path:
             state = _provider_value(self._context_provider).get("experiment_status")
@@ -1997,41 +2159,10 @@ class DataViewPage(_BaseWorkflowPage):
             self.column_selector.sync_columns()
             self.refreshed.emit(); return
         try:
-            with sqlite3.connect(db_path) as connection:
+            with closing(sqlite3.connect(db_path)) as connection:
                 selected = self._selected_channel_filter
                 headers, rows = self._epoch_rows(connection, selected, db_path)
-                self.table.setSortingEnabled(False); self.table.clearSelection(); self.table.setCurrentCell(-1, -1); self.table.clear(); self.table.setColumnCount(len(headers)); self.table.setHorizontalHeaderLabels(headers); self.table.setRowCount(len(rows))
-                for r, row in enumerate(rows):
-                    highlight_error = self._row_has_remark_error(headers, row)
-                    row_background = (
-                        self.table.palette().alternateBase()
-                        if self._stable_row_band(row)
-                        else self.table.palette().base()
-                    )
-                    for c, value in enumerate(row):
-                        header = str(headers[c] if c < len(headers) else "").strip().lower()
-                        is_remarks = header in {"remarks", "remark", "备注"} or "备注" in header
-                        if is_remarks:
-                            display_value = "" if value is None or (isinstance(value, str) and value.strip().lower() in {"", "none", "null"}) else str(value)
-                        else:
-                            display_value = _text(value, "None")
-                        item = QTableWidgetItem(display_value)
-                        item.setBackground(row_background)
-                        if highlight_error:
-                            item.setForeground(QBrush(QColor(255, 0, 0)))
-                        self.table.setItem(r, c, item)
-                self.column_selector.sync_columns()
-                self.table.resizeColumnsToContents()
-                self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
-                self.table.setSortingEnabled(True)
-                self._queue_table_anchor_restore(
-                    anchor_signature,
-                    previous_vertical_scroll_value,
-                    previous_horizontal_scroll_value,
-                    anchor_pixel_offset,
-                    was_at_top,
-                    was_at_bottom,
-                )
+                self._display_monitor_rows(headers, rows)
                 selected_label = self._channel_filter_label(selected)
                 self.status_label.setText(f"当前筛选：{selected_label}；读取 {len(rows)} 条监测记录，数据源：{db_path}")
         except (OSError, sqlite3.Error) as error:
@@ -2047,7 +2178,7 @@ class DataViewPage(_BaseWorkflowPage):
         channel_label = self._channel_filter_label(selected)
         default_directory = self._last_export_directory
         if not default_directory:
-            db_path = self._db_path()
+            db_path = self._historical_source.path if self._showing_history() else self._db_path()
             default_directory = os.path.dirname(db_path) if db_path else str(resolve_project_path("."))
         default_path = os.path.join(
             default_directory,
@@ -2067,20 +2198,25 @@ class DataViewPage(_BaseWorkflowPage):
         try:
             with open(file_path, "w", newline="", encoding="utf-8-sig") as stream:
                 writer = csv.writer(stream)
-                writer.writerow([
+                history = self._historical_source.table if self._showing_history() else None
+                writer.writerow(history.headers if history is not None else [
                     self.table.horizontalHeaderItem(index).text()
                     if self.table.horizontalHeaderItem(index) is not None else ""
                     for index in range(self.table.columnCount())
                 ])
-                for row in range(self.table.rowCount()):
-                    writer.writerow([
-                        self.table.item(row, column).text()
-                        if self.table.item(row, column) is not None else ""
-                        for column in range(self.table.columnCount())
-                    ])
+                if history is not None:
+                    for row in history.rows(selected):
+                        writer.writerow([self._monitor_cell_text(header, value) for header, value in zip(history.headers, row)])
+                else:
+                    for row in range(self.table.rowCount()):
+                        writer.writerow([
+                            self.table.item(row, column).text()
+                            if self.table.item(row, column) is not None else ""
+                            for column in range(self.table.columnCount())
+                        ])
             self.status_label.setText(f"已导出当前查询：{file_path}")
             return True
-        except OSError as error:
+        except (OSError, sqlite3.Error) as error:
             self.status_label.setText(f"导出失败：{error}")
             return False
 
@@ -4524,7 +4660,9 @@ class DataAnalysisPage(_BaseWorkflowPage):
         "recognition": {"title": "行为识别统计图", "data": "行为识别数据", "filename": "behavior_recognition"},
         "infrared": {"title": "红外温度折线图", "data": "红外温度数据", "filename": "infrared_temperature"},
     }
-    def __init__(self, context_provider: Any = None, health_source: Any = None, parent=None):
+    def __init__(self, context_provider: Any = None, health_source: Any = None, parent=None, historical_source=None):
+        self._historical_source = historical_source if historical_source is not None else HistoricalMonitorSource()
+        self._historical_table: Optional[HistoricalMonitorTable] = None
         self._base_context_provider = context_provider
         self._base_health_source = health_source
         self._selected_experiment_db_path: Optional[str] = None
@@ -4596,7 +4734,8 @@ class DataAnalysisPage(_BaseWorkflowPage):
         if self._analysis_worker is not None:
             self._analysis_worker.requestInterruption()
             self._analysis_worker.wait(3000)
-        self._cancel_historical_workbook_loads()
+        # Historical import is shared with P4. Navigating there must not
+        # interrupt the workbook that P4 is currently waiting to display.
         self._cancel_live_snapshot_worker()
         live_worker = self._live_snapshot_worker
         if live_worker is not None:
@@ -4605,9 +4744,15 @@ class DataAnalysisPage(_BaseWorkflowPage):
                     live_worker.wait(3000)
             except RuntimeError:
                 pass
+
+    def shutdown_background_tasks(self, timeout_ms=5000) -> bool:
+        self.stop_refresh()
+        self._cancel_historical_workbook_loads()
+        success = True
         for worker in tuple(self._historical_workers):
-            if worker.isRunning():
-                worker.wait(3000)
+            if worker.isRunning() and not worker.wait(timeout_ms):
+                success = False
+        return success
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -5003,6 +5148,8 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._historical_latest_rows = {}
         self._historical_start_timestamp = 0.0
         self._cancel_historical_workbook_loads()
+        self._historical_table = None
+        self._historical_source.clear()
         self._set_historical_loading(False)
         self._live_snapshot_error = ""
         self._update_live_analysis_status()
@@ -5294,16 +5441,28 @@ class DataAnalysisPage(_BaseWorkflowPage):
         try:
             cache_key = self._workbook_cache_key(path)
         except OSError as error:
+            self._cancel_historical_workbook_loads()
+            self._historical_table = None
             self._set_historical_loading(True, f"加载失败：{error}", "fault")
+            self._historical_source.failed(path, str(error))
             return
         if cache_key == self._legacy_comparison_cache_key:
             self._set_historical_loading(False)
+            if self._historical_table is not None and self._historical_source.table is not self._historical_table:
+                self._historical_source.ready(self._historical_table)
             return
-        if any(worker.isRunning() and worker.cache_key == cache_key for worker in self._historical_workers):
+        if any(
+            worker.isRunning() and worker.cache_key == cache_key
+            and worker.generation == self._historical_load_generation
+            and not worker.isInterruptionRequested()
+            for worker in self._historical_workers
+        ):
             self._set_historical_loading(True)
             return
 
         self._cancel_historical_workbook_loads()
+        self._historical_table = None
+        self._historical_source.loading(path)
         generation = self._historical_load_generation
         worker = _HistoricalWorkbookLoader(generation, cache_key, path)
         self._historical_workers.add(worker)
@@ -5327,6 +5486,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
         start_timestamp: float,
         comparison: Mapping[int, Any],
         latest_rows: Mapping[int, Mapping[str, Any]],
+        table: HistoricalMonitorTable,
     ) -> None:
         if generation != self._historical_load_generation:
             return
@@ -5342,14 +5502,18 @@ class DataAnalysisPage(_BaseWorkflowPage):
             int(channel): dict(values) for channel, values in latest_rows.items()
         }
         self._historical_start_timestamp = float(start_timestamp)
+        self._historical_table = table
+        self._historical_source.ready(table)
         self._set_historical_loading(False)
-        self.refresh()
+        if self.isVisible():
+            self.refresh()
 
     def _historical_workbook_failed(self, generation: int, _cache_key: tuple[Any, ...], error: str) -> None:
         if generation != self._historical_load_generation:
             return
         logger.warning(f"读取实验 Excel 失败：{error}")
         self._set_historical_loading(True, "加载失败", "fault")
+        self._historical_source.failed(str(_cache_key[0]), error)
 
     def _experiment_time_changed(self, _index: int) -> None:
         self._reset_compare_viewport()
@@ -5382,6 +5546,8 @@ class DataAnalysisPage(_BaseWorkflowPage):
         else:
             self._cancel_historical_workbook_loads()
             self._set_historical_loading(False)
+            self._historical_table = None
+            self._historical_source.clear()
         self._update_live_analysis_status()
         self.refresh()
     def _enhance_bio_card(self) -> None:
