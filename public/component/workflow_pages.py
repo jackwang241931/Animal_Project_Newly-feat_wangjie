@@ -73,6 +73,7 @@ from public.function.weight.weight_postprocessor import (
 from public.function.cage_control_commands import configurable_cages
 from public.util.shared_video_frames import shared_video_frame_store
 from public.util.project_paths import resolve_project_path
+from public.util.camera_resolution import visible_preview_dimensions
 from public.util.epoch_display import (
     L_MIN_TO_ML_HR,
     prepare_epoch_display,
@@ -390,13 +391,19 @@ class CageCalibrationImage(QLabel):
         super().__init__(text, parent)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._source_pixmap = QPixmap()
+        self._preview_size = QSize(*visible_preview_dimensions())
         self._frame_size = (0, 0)
         self._points: list[tuple[float, float]] = []
         self._detected_points: list[tuple[float, float]] = []
         self._calibration_mode = False
 
     def set_frame_image(self, pixmap: QPixmap, frame_size: tuple[int, int]) -> None:
-        self._source_pixmap = pixmap if isinstance(pixmap, QPixmap) else QPixmap()
+        # Reduce only the preview pixels. Calibration points continue to use
+        # the original capture dimensions supplied separately in frame_size.
+        self._source_pixmap = (
+            pixmap.scaled(self._preview_size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            if isinstance(pixmap, QPixmap) else QPixmap()
+        )
         self._frame_size = (max(int(frame_size[0]), 0), max(int(frame_size[1]), 0))
         self._refresh_pixmap()
 
@@ -457,7 +464,7 @@ class CageCalibrationImage(QLabel):
             self.update()
             return
         scaled = self._source_pixmap.scaled(
-            self.size(),
+            self.size().boundedTo(self._preview_size),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
@@ -3986,7 +3993,7 @@ class MachineVisionPage(_BaseWorkflowPage):
         frame_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         frame_layout = frame_card.layout()
         self.frame_label = CageCalibrationImage("轨迹相机无新帧")
-        self.frame_label.setMinimumSize(460, 480)
+        self.frame_label.setMinimumSize(460, 360)
         self.frame_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.frame_label.point_clicked.connect(self._on_cage_calibration_point)
         frame_layout.addWidget(self.frame_label, 1)

@@ -54,6 +54,7 @@ from Module.mouse_trajectory.trajectory_tuning import (
 from public.component.dialog.index.infrared_camera_read_SN_dialog_index import infrared_camera_read_SN_dialog
 from public.config_class.global_setting import global_setting
 from public.util.project_paths import resolve_project_path
+from public.util.camera_resolution import visible_preview_dimensions
 from public.util.native_crash_diagnostics import native_call
 from public.dao.SQLite.Monitor_Datas_Handle import Monitor_Datas_Handle
 from public.entity.MyQThread import MyQThread
@@ -962,6 +963,7 @@ def detach_shared_trajectory_service(consumer) -> bool:
 class AutoFitGraphicsView(QGraphicsView):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.limit_upscale = False
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
@@ -986,12 +988,15 @@ class AutoFitGraphicsView(QGraphicsView):
 
         self.resetTransform()
         self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+        if self.limit_upscale and self.transform().m11() > 1.0:
+            self.resetTransform()
         self.centerOn(rect.center())
 
 
 class DisplayPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._preview_size = visible_preview_dimensions()
         self._init_ui()
 
     def _init_ui(self):
@@ -1082,7 +1087,9 @@ class DisplayPanel(QWidget):
         max_width = max(int(viewport.width()), 1)
         max_height = max(int(viewport.height()), 1)
         if max_width <= 1 or max_height <= 1:
-            max_width, max_height = 960, 540
+            max_width, max_height = self._preview_size
+        max_width = min(max_width, self._preview_size[0])
+        max_height = min(max_height, self._preview_size[1])
 
         height, width = frame.shape[:2]
         scale = min(max_width / max(width, 1), max_height / max(height, 1), 1.0)
@@ -1092,6 +1099,7 @@ class DisplayPanel(QWidget):
         return cv2.resize(frame, target_size, interpolation=cv2.INTER_AREA)
 
     def show_image(self, image_path):
+        self.graphics_view.limit_upscale = False
         self._detach_custom_widget()
         self.placeholder_label.hide()
         self.graphics_view.show()
@@ -1126,6 +1134,7 @@ class DisplayPanel(QWidget):
         self.graphics_view.hide()
 
     def show_frame(self, frame):
+        self.graphics_view.limit_upscale = True
         timings = {
             "resize_ms": 0.0,
             "convert_ms": 0.0,

@@ -178,7 +178,7 @@ class MouseTrajectoryThread(MyQThread):
         self.final_outputs_done = False
         self.mouse_annotated_jpg_quality = 75
         self.annotated_save_interval_seconds = 1.0
-        self.annotated_output_size = (64, 24)
+        self.annotated_output_size = (640, 360)
         self.last_annotated_schedule_by_cage: dict[int, float] = {}
         self.last_annotated_save_by_cage: dict[int, float] = {}
         self.latest_annotated_path_by_cage: dict[int, Path] = {}
@@ -2320,6 +2320,11 @@ class MouseTrajectoryThread(MyQThread):
             )
             if image is None or image.ndim not in (2, 3) or image.shape[0] <= 0 or image.shape[1] <= 0:
                 return None, None
+
+            target_w, target_h = self.annotated_output_size
+            if image.shape[1] != target_w or image.shape[0] != target_h:
+                interpolation = cv2.INTER_AREA if image.shape[1] > target_w or image.shape[0] > target_h else cv2.INTER_LINEAR
+                image = cv2.resize(image, (target_w, target_h), interpolation=interpolation)
 
             encode_start = time.perf_counter()
             encoded_ok, encoded = cv2.imencode(
