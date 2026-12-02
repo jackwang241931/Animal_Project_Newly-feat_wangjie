@@ -73,7 +73,6 @@ from public.function.cage_control_commands import configurable_cages
 from public.util.shared_video_frames import shared_video_frame_store
 from public.util.project_paths import resolve_project_path
 from public.util.epoch_display import (
-    CUMULATIVE_DISPLAY_TITLES,
     L_MIN_TO_ML_HR,
     prepare_epoch_display,
 )
@@ -2012,7 +2011,7 @@ class DataViewPage(_BaseWorkflowPage):
                     for c, value in enumerate(row):
                         header = str(headers[c] if c < len(headers) else "").strip().lower()
                         is_remarks = header in {"remarks", "remark", "备注"} or "备注" in header
-                        if is_remarks or headers[c] in CUMULATIVE_DISPLAY_TITLES:
+                        if is_remarks:
                             display_value = "" if value is None or (isinstance(value, str) and value.strip().lower() in {"", "none", "null"}) else str(value)
                         else:
                             display_value = _text(value, "None")
