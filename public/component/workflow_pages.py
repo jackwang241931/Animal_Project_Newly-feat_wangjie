@@ -50,6 +50,7 @@ from PyQt6.QtWidgets import (
 from public.component.analysis_export_widgets import ChartImageDialog
 from public.component.analysis_performance import extrema_preview, sleep_preview, sleep_segments
 from public.component.live_analysis_snapshot import LiveDatabaseSnapshotLoader
+from public.component.table_column_selector import TableColumnSelector
 from loguru import logger
 
 from public.config_class.global_setting import global_setting
@@ -1535,12 +1536,16 @@ class DataViewPage(_BaseWorkflowPage):
         self.export_button.clicked.connect(self.export_current_query)
         filter_box.addWidget(self.export_button)
         self.fill_note = QLabel("每 2 秒自动刷新；VO₂、VCO₂、RER、EE 只在参考气与样本数据有效时计算。")
+        self.fill_note.setWordWrap(True)
         self.fill_note.setProperty("hint", True); filter_box.addWidget(self.fill_note, 1)
         layout.addWidget(filter_card)
         self.status_label = QLabel("暂无本地数据"); self.status_label.setProperty("hint", True); layout.addWidget(self.status_label)
+        self.status_label.setWordWrap(True)
         self.table = QTableWidget(0, 0); self.table.setAlternatingRowColors(False); self.table.setSortingEnabled(True)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.cellClicked.connect(self._show_cell_detail)
+        self.column_selector = TableColumnSelector(self.table, filter_card)
+        filter_box.insertWidget(filter_box.indexOf(self.export_button), self.column_selector)
         layout.addWidget(self.table, 1)
         self._pending_table_restore = None
         self._table_restore_timer = QTimer(self)
@@ -1969,6 +1974,7 @@ class DataViewPage(_BaseWorkflowPage):
                 else "未开始实验或暂无本地数据库"
             )
             self.table.clear(); self.table.setRowCount(0); self.table.setColumnCount(0); self.status_label.setText(message)
+            self.column_selector.sync_columns()
             self.refreshed.emit(); return
         try:
             with sqlite3.connect(db_path) as connection:
@@ -1994,6 +2000,7 @@ class DataViewPage(_BaseWorkflowPage):
                         if highlight_error:
                             item.setForeground(QBrush(QColor(255, 0, 0)))
                         self.table.setItem(r, c, item)
+                self.column_selector.sync_columns()
                 self.table.resizeColumnsToContents()
                 self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
                 self.table.setSortingEnabled(True)
