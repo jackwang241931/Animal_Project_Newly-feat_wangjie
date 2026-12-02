@@ -13,6 +13,12 @@ from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Modbus.Modbus_Type import Modbus_Slave_Ids, Modbus_Slave_Type
 from public.function.weight.weight_series_formatter import format_weight_series_for_storage
 from public.util.time_util import time_util
+from public.util.epoch_display import (
+    CUMULATIVE_DISPLAY_COLUMNS,
+    FLOW_DISPLAY_TITLES,
+    flow_display_value,
+)
+from public.util.consumption import cage_number, cumulative_amount, load_consumption_baselines
 
 
 class DbTransferExcel():
@@ -181,6 +187,25 @@ class DbTransferExcel():
         df = df.copy()
         export_col_mapping = dict(col_mapping)
         export_col_mapping.update(self.EPOCH_DISPLAY_DESCRIPTIONS)
+        for key, title in FLOW_DISPLAY_TITLES.items():
+            if key in df.columns:
+                source_title = col_mapping.get(key, key)
+                df[key] = df[key].map(lambda value, source=source_title: flow_display_value(value, source))
+                export_col_mapping[key] = title
+        for key, title, source in CUMULATIVE_DISPLAY_COLUMNS:
+            if key not in df.columns:
+                position = list(df.columns).index(source) + 1 if source in df.columns else len(df.columns)
+                df.insert(position, key, None)
+            if source in df.columns:
+                baselines = getattr(self, "_consumption_baselines", {})
+                fallback_cage = cage_number(table_name.rsplit("_", 1)[-1])
+                cages = df["mouse_cage_number"] if "mouse_cage_number" in df.columns else [fallback_cage] * len(df)
+                amounts = []
+                for cage, current in zip(cages, df[source]):
+                    baseline = baselines.get((cage_number(cage, fallback_cage), source))
+                    amounts.append(cumulative_amount(baseline[0] if baseline is not None else None, current))
+                df[key] = amounts
+            export_col_mapping[key] = title
         if "WM_weight_num" in df.columns:
             df["WM_weight_num"] = df["WM_weight_num"].map(
                 format_weight_series_for_storage
@@ -244,6 +269,8 @@ class DbTransferExcel():
                            chunksize: int = None):
 
         try:
+            with self.handler.sqlite_manager.get_connection() as connection:
+                self._consumption_baselines = load_consumption_baselines(connection)
             tables = self.get_table_list()
             # logger.critical(f"tables: {tables}")
             if not tables:

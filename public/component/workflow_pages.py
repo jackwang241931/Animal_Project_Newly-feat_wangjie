@@ -72,6 +72,12 @@ from public.function.weight.weight_postprocessor import (
 from public.function.cage_control_commands import configurable_cages
 from public.util.shared_video_frames import shared_video_frame_store
 from public.util.project_paths import resolve_project_path
+from public.util.epoch_display import (
+    CUMULATIVE_DISPLAY_TITLES,
+    L_MIN_TO_ML_HR,
+    prepare_epoch_display,
+)
+from public.util.consumption import load_consumption_baselines
 from Module.mouse_trajectory.paths import EXPORT_DIR as TRAJECTORY_EXPORT_DIR
 from Module.new_monitor_data.ui.custom.table.TableCellDetailDialog import CellDetailDialog
 from Module.mouse_trajectory_analysis.analysis_core import (
@@ -125,8 +131,8 @@ COMPARE_METRIC_DEFINITIONS = (
     ("氧气（%）", ("ZOS_oxygen_num", "氧浓度(%)")),
     ("二氧化碳（ppm）", ("UGC_air_pressure", "拟合后CO2")),
     ("跑轮", ("ENM_running_wheel_num", "running_wheel_num", "running_wheel_rotations", "跑轮", "跑轮圈数")),
-    ("VO₂ 氧耗量（L/min）", ("vo2_consumption", "VO2_L_min", "VO2_ml_min", "VO2", "vo2")),
-    ("VCO₂ 二氧化碳产生量（L/min）", ("vco2_production", "VCO2_L_min", "VCO2_ml_min", "VCO2", "vco2")),
+    ("VO₂ 氧耗量（mL/hr）", ("vo2_consumption", "VO2_L_min", "VO2_ml_min", "VO2", "vo2")),
+    ("VCO₂ 二氧化碳产生量（mL/hr）", ("vco2_production", "VCO2_L_min", "VCO2_ml_min", "VCO2", "vco2")),
     ("RER 呼吸熵", ("rer_rq_filtered", "rer_rq", "RER", "RQ", "respiratory_exchange_ratio")),
     ("EE 能量消耗（kcal/hr）", ("ee_energy_expenditure", "EE_kcal_hr", "EE", "energy_expenditure")),
 )
@@ -1698,6 +1704,7 @@ class DataViewPage(_BaseWorkflowPage):
     def _epoch_rows(connection: sqlite3.Connection, selected: int, db_path: Optional[str] = None) -> tuple[list[str], list[tuple[Any, ...]]]:
         """Use the old monitor's one-row-per-cage Epoch source, not raw-table unions."""
         cage_tables = DataViewPage._epoch_tables(connection)
+        consumption_baselines = load_consumption_baselines(connection)
         filter_all_table_by_cage = False
         if selected not in (None, -1):
             tables = [name for name in cage_tables if _table_matches_channel(name, int(selected))]
@@ -1728,7 +1735,7 @@ class DataViewPage(_BaseWorkflowPage):
                 (f"{table}_meta",),
             ).fetchone()
             if "time" in columns and has_meta:
-                return DataViewPage._legacy_epoch_rows(db_path, table)
+                return DataViewPage._legacy_epoch_rows(db_path, table, consumption_baselines)
 
         definitions = Others_Tables.Epoch_Data.value["data"]["column"]
         descriptions = {name: description for name, description, _type in definitions}
@@ -1752,15 +1759,22 @@ class DataViewPage(_BaseWorkflowPage):
                             continue
                     except (TypeError, ValueError):
                         continue
+                if record.get("mouse_cage_number") is None:
+                    record["mouse_cage_number"] = cage_number
                 records.append((str(cage_number), record))
         if not records:
             return [], []
         if len(tables) > 1:
             records.sort(key=lambda item: str(item[1].get("time") or ""), reverse=True)
             records = records[:200]
-        headers = [descriptions.get(column, column) for column in column_names]
+        column_names, headers, display_rows = prepare_epoch_display(
+            column_names,
+            [descriptions.get(column, column) for column in column_names],
+            [record for _cage_number, record in records],
+            baselines=consumption_baselines,
+        )
         rows = []
-        for _cage_number, record in records:
+        for record in display_rows:
             values = (
                 DataViewPage._cage_display_name(record.get(column))
                 if column == "mouse_cage_number"
@@ -1771,7 +1785,7 @@ class DataViewPage(_BaseWorkflowPage):
         return headers, rows
 
     @staticmethod
-    def _legacy_epoch_rows(db_path: str, table: str) -> tuple[list[str], list[tuple[Any, ...]]]:
+    def _legacy_epoch_rows(db_path: str, table: str, consumption_baselines=None) -> tuple[list[str], list[tuple[Any, ...]]]:
         """Project the old monitor DAO result without changing the new table UI."""
         handle = Monitor_Datas_Handle(db_name=db_path)
         try:
@@ -1797,6 +1811,13 @@ class DataViewPage(_BaseWorkflowPage):
                     key = weight_row_key(record, fallback_cage=gid if gid != -1 else None)
                     if key in fitted:
                         record[EPOCH_WEIGHT_COLUMN_KEY] = fitted[key]
+            if consumption_baselines is None:
+                with handle.sqlite_manager.get_connection() as connection:
+                    consumption_baselines = load_consumption_baselines(connection)
+            columns, titles, records = prepare_epoch_display(
+                columns, titles, records, baselines=consumption_baselines,
+                fallback_cage=gid if gid != -1 else None,
+            )
             rows = []
             for record in records:
                 values = (
@@ -1991,7 +2012,7 @@ class DataViewPage(_BaseWorkflowPage):
                     for c, value in enumerate(row):
                         header = str(headers[c] if c < len(headers) else "").strip().lower()
                         is_remarks = header in {"remarks", "remark", "备注"} or "备注" in header
-                        if is_remarks:
+                        if is_remarks or headers[c] in CUMULATIVE_DISPLAY_TITLES:
                             display_value = "" if value is None or (isinstance(value, str) and value.strip().lower() in {"", "none", "null"}) else str(value)
                         else:
                             display_value = _text(value, "None")
@@ -6318,6 +6339,8 @@ class DataAnalysisPage(_BaseWorkflowPage):
                         ):
                             continue
                         for value in _numbers(raw_value):
+                            if metric_index in {6, 7}:
+                                value *= 60.0 if column.casefold().endswith("_ml_min") else L_MIN_TO_ML_HR
                             series.append((str(raw_time if raw_time is not None else row_index), value))
                     if series:
                         if preview_limit is not None:

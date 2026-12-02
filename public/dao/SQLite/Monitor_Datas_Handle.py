@@ -18,6 +18,7 @@ from public.function.weight.weight_series_formatter import format_weight_series_
 # 监控数据操作类
 from public.util.time_util import time_util
 from public.util.project_paths import resolve_project_path
+from public.util.consumption import record_consumption_baseline
 #logger = logger.bind(category="deep_camera_logger")
 
 class Monitor_Datas_Handle():
@@ -95,6 +96,7 @@ class Monitor_Datas_Handle():
         self.zero_fill_cache = {}
         self.last_valid_value_cache = {}
         self.running_wheel_baseline_cache = {}
+        self._recorded_consumption_baselines = set()
         self._meta_cache = {}
         self.init_construct(db_name)
 
@@ -962,6 +964,12 @@ class Monitor_Datas_Handle():
                 # logger.critical(f"{data}|||{columns_all_except_id}|||{data_store}")
                 result = self.sqlite_manager.insert(table_name, **data_store)
                 if result == 1:
+                    baseline_key = (int(data['mouse_cage_number']), data.get('module_name'))
+                    if data.get('module_name') in {'DWM', 'EM'} and baseline_key not in self._recorded_consumption_baselines:
+                        with self.sqlite_manager.execute_transaction() as cursor:
+                            recorded = record_consumption_baseline(cursor.connection, *baseline_key)
+                        if recorded:
+                            self._recorded_consumption_baselines.add(baseline_key)
                     self._record_weight_window_state(data, table_name)
                     logger.info(f"数据插入表{table_name}成功！")
                     return True, None
