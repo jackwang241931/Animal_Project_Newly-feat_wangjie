@@ -31,6 +31,7 @@ from public.util.experiment_module_selection import (
     filter_camera_mappings,
 )
 from public.util.project_paths import resolve_project_path
+from public.util.camera_resolution import visible_image_saving_enabled
 from public.util.shared_video_frames import shared_video_frame_store
 from public.util.time_util import time_util
 from public.util.uvc_camera_util import (
@@ -190,7 +191,8 @@ def _as_bool(value, default=False):
 
 
 def _save_raw_frames():
-
+    if not visible_image_saving_enabled():
+        return False
     config = _camera_config() or {}
     deep_config = config.get("DEEP_CAMERA", {}) if isinstance(config, dict) else {}
     trajectory_config = config.get("MOUSE_TRAJECTORY", {}) if isinstance(config, dict) else {}
@@ -278,7 +280,11 @@ def _video_recorder_config():
         bufsize_kbps=int(float(config.get("video_bufsize_kbps", 240) or 240)),
         preset=str(config.get("video_preset", "ultrafast") or "ultrafast"),
         encoder_threads=int(float(config.get("video_encoder_threads", 1) or 1)),
-        fragment_seconds=float(config.get("video_fragment_seconds", 2) or 2),
+        encoder=str(config.get("video_encoder", "libx265") or "libx265"),
+        segment_seconds=float(config.get("video_segment_seconds", 60) or 60),
+        fsync_interval_seconds=float(config.get("video_metadata_fsync_seconds", 5) or 5),
+        max_pending_frames=int(float(config.get("video_max_pending_frames", 128) or 128)),
+        close_timeout_seconds=float(config.get("video_close_timeout_seconds", 10) or 10),
         stats_interval_seconds=float(config.get("video_stats_interval_seconds", 5) or 5),
     )
 
@@ -398,7 +404,12 @@ class Delete_file(MyQThread):
     def _is_video_output_file(self, file_path):
         try:
             video_dir = str(_deep_camera_config().get("video_dir", "video") or "video").strip("/\\").lower()
-            return os.path.basename(os.path.dirname(file_path)).lower() == video_dir
+            # Segments and metadata now live several levels below video/.
+            relative = Path(file_path).resolve().relative_to(Path(self.path).resolve())
+            video_parts = tuple(part.lower() for part in Path(video_dir).parts)
+            parents = tuple(part.lower() for part in relative.parts[:-1])
+            return any(parents[index:index + len(video_parts)] == video_parts
+                       for index in range(len(parents)))
         except Exception:
             return False
 
@@ -929,6 +940,10 @@ class UVCCameraProcessor(MyQThread):
                 device_index=getattr(self, "device_index", None),
             ):
                 ret, color_image = self.capture.read()
+                # These are host timestamps at read completion, before resize,
+                # queueing or encoding. Preserve their integer nanoseconds.
+                capture_monotonic_ns = time.monotonic_ns()
+                capture_utc_ns = time.time_ns()
         except cv2.error as error:
             self._handle_capture_read_failure(f"OpenCV error: {error}")
             return
@@ -942,8 +957,7 @@ class UVCCameraProcessor(MyQThread):
         color_image = _fit_capture_frame(
             color_image, self.frame_width, self.frame_height
         )
-        timestamp = time.time()
-        capture_monotonic_ns = time.monotonic_ns()
+        timestamp = capture_utc_ns / 1_000_000_000
         self.consecutive_read_failures = 0
         self.last_success_frame_time = timestamp
         self.frame_id += 1
@@ -968,6 +982,10 @@ class UVCCameraProcessor(MyQThread):
                 self.path,
                 color_image,
                 timestamp,
+                capture_monotonic_ns=capture_monotonic_ns,
+                capture_utc_ns=capture_utc_ns,
+                frame_id=self.frame_id,
+                camera_session_id=self.camera_session_id,
             )
         with lock:
             frame_nums += 1
@@ -1375,12 +1393,12 @@ def start():
             else:
                 video_recorder_thread = None
                 logger.error(
-                    "FFmpeg video recording disabled: ffmpeg executable was not found. "
-                    "Install imageio-ffmpeg or set DEEP_CAMERA.ffmpeg_path."
+                    f"HEVC/MKV recording unavailable: {recorder.availability_error}. "
+                    "Check DEEP_CAMERA.ffmpeg_path and video_encoder."
                 )
                 _emit_runtime_diagnostic(
                     "video_record_unavailable",
-                    "ffmpeg executable was not found; camera capture and trajectory continue normally",
+                    f"{recorder.availability_error}; camera capture and trajectory continue normally",
                 )
         else:
             video_recorder_thread = None
@@ -1519,6 +1537,9 @@ def stop():
             video_recorder_thread.requestInterruption()
             if video_recorder_thread.isRunning() and not video_recorder_thread.wait(120000):
                 logger.error("FFmpeg video recorder stop timed out")
+                stop_succeeded = False
+            elif not video_recorder_thread.finalization_succeeded:
+                logger.error("HEVC/MKV video or metadata finalization was not confirmed")
                 stop_succeeded = False
         except Exception as e:
             stop_succeeded = False

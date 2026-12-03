@@ -1,18 +1,33 @@
+"""Segmented HEVC/Matroska recording with durable capture-frame indexes."""
+from __future__ import annotations
+
+import csv
+import json
 import os
 import shutil
 import subprocess
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 import cv2
 from loguru import logger
-
 from public.entity.MyQThread import MyQThread
+
+FRAME_COLUMNS = (
+    "group_id", "cage_number", "a_path", "b_path", "a_frame_idx", "b_frame_idx",
+    "a_monotonic_ns", "a_utc_ns", "b_monotonic_ns", "b_utc_ns", "delta_ns",
+    "a_capture_frame_id", "a_camera_session_id",
+)
+SEGMENT_COLUMNS = (
+    "event", "group_id", "cage_number", "camera_id", "path", "segment_index",
+    "start_monotonic_ns", "end_monotonic_ns", "start_utc_ns", "end_utc_ns",
+    "frame_count", "byte_count", "status", "encoder_return_code",
+)
 
 
 @dataclass(frozen=True)
@@ -22,41 +37,52 @@ class FFmpegVideoRecorderConfig:
     fps: float = 10.0
     width: int = 640
     height: int = 360
+    encoder: str = "libx265"
     bitrate_kbps: int = 100
     maxrate_kbps: int = 120
     bufsize_kbps: int = 240
     preset: str = "ultrafast"
     encoder_threads: int = 1
-    fragment_seconds: float = 2.0
+    segment_seconds: float = 60.0
+    fsync_interval_seconds: float = 5.0
+    max_pending_frames: int = 128
+    close_timeout_seconds: float = 10.0
     stats_interval_seconds: float = 5.0
+
+
+@dataclass(frozen=True)
+class _CapturedFrame:
+    cage_number: int
+    frame: Any
+    monotonic_ns: int
+    utc_ns: int
+    capture_frame_id: int | None
+    camera_session_id: int | None
 
 
 @dataclass
 class _WriterState:
     cage_number: int
-    output_path: str
-    recording_path: str
-    process: subprocess.Popen
-    started_monotonic: float
-    next_frame_due: float
-    last_frame: Any = None
-    last_frame_timestamp: float = 0.0
-    encoded_frames: int = 0
-    write_seconds: float = 0.0
+    segment_index: int
+    path: Path
+    relative_path: str
+    process: Any
+    start_monotonic_ns: int
+    start_utc_ns: int
+    end_monotonic_ns: int | None = None
+    end_utc_ns: int | None = None
+    frame_count: int = 0
 
 
 def find_ffmpeg_executable(configured_path: str = "") -> str:
     configured_path = str(configured_path or "").strip().strip('"')
     if configured_path and os.path.isfile(configured_path):
         return os.path.abspath(configured_path)
-
     system_ffmpeg = shutil.which("ffmpeg")
     if system_ffmpeg:
         return os.path.abspath(system_ffmpeg)
-
     try:
         import imageio_ffmpeg
-
         bundled_ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         if bundled_ffmpeg and os.path.isfile(bundled_ffmpeg):
             return os.path.abspath(bundled_ffmpeg)
@@ -65,455 +91,385 @@ def find_ffmpeg_executable(configured_path: str = "") -> str:
     return ""
 
 
+def _creation_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+
+
+def _utc_text(utc_ns: int | None) -> str | None:
+    if utc_ns is None:
+        return None
+    seconds, nanos = divmod(utc_ns, 1_000_000_000)
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{nanos:09d}Z"
+
+
 class FFmpegVideoRecorderThread(MyQThread):
-    def __init__(
-        self,
-        config: FFmpegVideoRecorderConfig,
-        session_timestamp: float | None = None,
-        diagnostic_callback: Callable[[str, str], None] | None = None,
-        recovery_root: str = "",
-    ):
+    """Each cage is one single-camera group; stale frames are never repeated.
+
+    (a_path, a_frame_idx) identifies an encoded frame. B fields/delta_ns stay
+    empty. Capture timestamps are integers, never reconstructed from video FPS.
+    """
+
+    def __init__(self, config: FFmpegVideoRecorderConfig, session_timestamp: float | None = None,
+                 diagnostic_callback: Callable[[str, str], None] | None = None, recovery_root: str = ""):
         super().__init__(name="deep_camera_ffmpeg_video_recorder")
         self.config = config
         self.ffmpeg_executable = find_ffmpeg_executable(config.ffmpeg_path)
         self.session_timestamp = float(session_timestamp or time.time())
         self.diagnostic_callback = diagnostic_callback
-        self.recovery_root = str(recovery_root or "")
-
-        self.fps = max(float(config.fps), 0.1)
+        # Keep the existing constructor argument; previous recordings are
+        # never rewritten by the new recorder.
+        self.storage_root = Path(recovery_root) if recovery_root else None
+        output_name = Path(config.output_dir_name or "video")
+        if output_name.is_absolute() or ".." in output_name.parts:
+            raise ValueError("video_dir must be a relative directory inside camera storage")
+        self.output_dir_name = str(output_name)
         self.width = max(2, int(config.width) // 2 * 2)
         self.height = max(2, int(config.height) // 2 * 2)
-        self.bitrate_kbps = max(1, int(config.bitrate_kbps))
-        self.maxrate_kbps = max(self.bitrate_kbps, int(config.maxrate_kbps))
-        self.bufsize_kbps = max(self.maxrate_kbps, int(config.bufsize_kbps))
-        self.encoder_threads = max(1, int(config.encoder_threads))
-        self.fragment_seconds = max(0.5, float(config.fragment_seconds))
-        self.stats_interval_seconds = max(float(config.stats_interval_seconds), 1.0)
-        self.output_dir_name = str(config.output_dir_name or "video").strip("/\\") or "video"
-
+        self.fps = max(float(config.fps), 0.1)
+        self.segment_ns = max(1, int(float(config.segment_seconds) * 1_000_000_000))
+        self.fsync_interval_seconds = max(0.01, float(config.fsync_interval_seconds))
+        self.max_pending_frames = max(1, int(config.max_pending_frames))
         self.pending_lock = threading.Lock()
-        self.pending_frames: dict[int, tuple[str, Any, float]] = {}
+        self.pending_frames: deque[_CapturedFrame] = deque()
+        self.next_frame_due_ns: dict[int, int] = {}
+        self.submitted_frames = Counter()
+        self.sampled_out_frames = Counter()
+        self.dropped_frames = Counter()
+        self.recorded_frames = Counter()
+        self.segment_numbers = Counter()
         self.writer_states: dict[int, _WriterState] = {}
         self.disabled_cages: set[int] = set()
-        self.submitted_frames = defaultdict(int)
-        self.replaced_frames = defaultdict(int)
-        self.last_stats_time = time.monotonic()
+        self.errors: list[str] = []
+        self.session_dir: Path | None = None
+        self.start_utc_ns: int | None = None
+        self.end_utc_ns: int | None = None
+        self._frames_stream = self._segments_stream = self._encoder_log = None
+        self._frames_writer = self._segments_writer = None
+        self._availability_error = ""
+        self._available: bool | None = None
+        self._last_sync = time.monotonic()
+        self._last_stats = time.monotonic()
+        self._finished = False
+        self.finalization_succeeded = False
         self.accepting_frames = bool(self.ffmpeg_executable)
 
     @property
-    def available(self):
-        return bool(self.ffmpeg_executable)
+    def availability_error(self) -> str:
+        self.available
+        return self._availability_error
 
-    def _emit_diagnostic(self, event: str, message: str):
+    @property
+    def available(self) -> bool:
+        if self._available is None:
+            self._available = False
+            if not self.ffmpeg_executable:
+                self._availability_error = "ffmpeg executable was not found"
+            elif self.config.encoder != "libx265" and not self.config.encoder.startswith("hevc_"):
+                self._availability_error = "video_encoder must be an HEVC/H.265 encoder"
+            else:
+                try:
+                    result = subprocess.run(
+                        [self.ffmpeg_executable, "-hide_banner", "-encoders"],
+                        capture_output=True, timeout=10, creationflags=_creation_flags(),
+                    )
+                    self._available = result.returncode == 0 and any(
+                        len(fields := line.split()) >= 2 and fields[1] == self.config.encoder
+                        for line in result.stdout.decode(errors="replace").splitlines()
+                    )
+                    if not self._available:
+                        self._availability_error = f"HEVC encoder {self.config.encoder} is unavailable"
+                except Exception as error:
+                    self._availability_error = str(error)
+            self.accepting_frames = self.accepting_frames and bool(self._available) and not self._stop_requested
+        return self._available
+
+    def _emit_diagnostic(self, event: str, message: str) -> None:
         if self.diagnostic_callback is not None:
             try:
                 self.diagnostic_callback(event, message)
             except Exception as error:
                 logger.debug(f"video recorder diagnostic callback failed: {error}")
 
-    def submit_frame(self, cage_number: int, cage_path: str, frame, timestamp: float):
-        if not self.accepting_frames or frame is None:
-            return False
+    def _error(self, message: str) -> None:
+        self.errors.append(str(message))
+        logger.error(message)
+        self._emit_diagnostic("video_record_failed", str(message))
 
+    def submit_frame(self, cage_number: int, cage_path: str, frame, timestamp: float | None = None, *,
+                     capture_monotonic_ns: int | None = None, capture_utc_ns: int | None = None,
+                     frame_id: int | None = None, camera_session_id: int | None = None) -> bool:
+        if frame is None:
+            return False
         cage_number = int(cage_number)
-        if cage_number in self.disabled_cages:
-            return False
-
+        if not 1 <= cage_number <= 8:
+            raise ValueError("visible-camera cage number must be 1..8")
+        monotonic_ns = int(capture_monotonic_ns if capture_monotonic_ns is not None else time.monotonic_ns())
+        utc_ns = int(capture_utc_ns if capture_utc_ns is not None else time.time_ns())
         with self.pending_lock:
-            if cage_number in self.pending_frames:
-                self.replaced_frames[cage_number] += 1
-            # capture.read() returns a new array. Keeping that reference avoids a
-            # full-resolution copy in the camera and trajectory path.
-            self.pending_frames[cage_number] = (str(cage_path), frame, float(timestamp))
+            if not self.accepting_frames or cage_number in self.disabled_cages:
+                return False
+            if self.storage_root is None:
+                self.storage_root = Path(cage_path).parent
             self.submitted_frames[cage_number] += 1
+            interval_ns = max(1, int(1_000_000_000 / self.fps))
+            due_ns = self.next_frame_due_ns.get(cage_number, monotonic_ns)
+            if monotonic_ns < due_ns:
+                self.sampled_out_frames[cage_number] += 1
+                return False
+            if len(self.pending_frames) >= self.max_pending_frames:
+                self.dropped_frames[cage_number] += 1
+                return False
+            # Keep the sampling cadence anchored to scheduled capture times.
+            # Anchoring to the last received frame would accumulate UVC jitter.
+            self.next_frame_due_ns[cage_number] = due_ns + (
+                (monotonic_ns - due_ns) // interval_ns + 1
+            ) * interval_ns
+            # Only recording pixels are reduced here; capture/trajectory retain
+            # their full-resolution array. Buffering 640x360 frames also bounds
+            # memory during simultaneous segment rotation across eight cages.
+            recording_frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
+            self.pending_frames.append(_CapturedFrame(
+                cage_number, recording_frame, monotonic_ns, utc_ns, frame_id, camera_session_id,
+            ))
         return True
 
     def stop(self):
-        self.accepting_frames = False
+        with self.pending_lock:
+            self.accepting_frames = False
         super().stop()
 
     def run(self):
-        self._running = True
-        self._stop_requested = False
-        self._paused = False
-        self._recover_existing_recordings()
-        expected_mb_10h = self.bitrate_kbps * 1000 * 10 * 60 * 60 / 8 / 1_000_000
-        logger.info(
-            f"FFmpeg video recorder started: ffmpeg={self.ffmpeg_executable}, "
-            f"size={self.width}x{self.height}, fps={self.fps:g}, "
-            f"bitrate={self.bitrate_kbps}kbps, estimated_10h={expected_mb_10h:.1f}MB/cage"
-        )
-        self._emit_diagnostic(
-            "video_record_started",
-            f"ffmpeg={self.ffmpeg_executable}, size={self.width}x{self.height}, "
-            f"fps={self.fps:g}, bitrate_kbps={self.bitrate_kbps}, "
-            f"estimated_10h_mb_per_cage={expected_mb_10h:.1f}",
-        )
+        self._running = not self._stop_requested
         try:
-            while self._running and not self.isInterruptionRequested():
+            if not self.available:
+                raise RuntimeError(self.availability_error)
+            if self.storage_root is None:
+                raise ValueError("camera recording storage root is missing")
+            self._ensure_session()
+            self._emit_diagnostic("video_record_started", f"codec=HEVC, container=MKV, output={self.session_dir}")
+            while True:
+                with self.pending_lock:
+                    pending = bool(self.pending_frames)
+                if not pending and (self._stop_requested or not self._running or self.isInterruptionRequested()):
+                    break
                 self.dosomething()
+        except Exception as error:
+            self._error(f"video recording session failed: {error}")
         finally:
-            self.accepting_frames = False
-            self._close_all_writers()
+            with self.pending_lock:
+                self.accepting_frames = False
+            self._finish_session()
             self._running = False
-            logger.info("FFmpeg video recorder thread released")
+
+    def _ensure_session(self) -> None:
+        if self.session_dir is not None:
+            return
+        if self.storage_root is None:
+            raise ValueError("camera recording storage root is missing")
+        parent = self.storage_root / self.output_dir_name
+        parent.mkdir(parents=True, exist_ok=True)
+        stem = datetime.fromtimestamp(self.session_timestamp, timezone.utc).strftime("capture_%Y%m%dT%H%M%S_%fZ")
+        number = 1
+        while True:
+            directory = parent / (stem if number == 1 else f"{stem}_{number}")
+            try:
+                directory.mkdir()
+                break
+            except FileExistsError:
+                number += 1
+        self.start_utc_ns = time.time_ns()
+        self._frames_stream = (directory / "frames.csv").open("w", newline="", encoding="utf-8-sig")
+        self._segments_stream = (directory / "video_segments.csv").open("w", newline="", encoding="utf-8-sig")
+        self._frames_writer = csv.DictWriter(self._frames_stream, fieldnames=FRAME_COLUMNS)
+        self._segments_writer = csv.DictWriter(self._segments_stream, fieldnames=SEGMENT_COLUMNS)
+        self._frames_writer.writeheader()
+        self._segments_writer.writeheader()
+        self._encoder_log = (directory / "encoder_errors.log").open("ab", buffering=0)
+        self.session_dir = directory
+        self._sync_metadata(force=True)
 
     def dosomething(self):
-        self._consume_latest_frames()
-        now = time.monotonic()
-        frame_interval = 1.0 / self.fps
-
-        for cage_number, state in list(self.writer_states.items()):
-            if state.last_frame is None or now < state.next_frame_due:
-                continue
-            try:
-                frame = cv2.resize(
-                    state.last_frame,
-                    (self.width, self.height),
-                    interpolation=cv2.INTER_AREA,
-                )
-                if not frame.flags.c_contiguous:
-                    frame = frame.copy(order="C")
-                write_started = time.perf_counter()
-                state.process.stdin.write(frame.tobytes())
-                state.write_seconds += time.perf_counter() - write_started
-                state.encoded_frames += 1
-                state.next_frame_due += frame_interval
-                if state.next_frame_due < now - frame_interval:
-                    state.next_frame_due = now + frame_interval
-            except Exception as error:
-                logger.error(
-                    f"FFmpeg video write failed: cage={cage_number}, "
-                    f"output={state.recording_path}, reason={error}"
-                )
-                self._emit_diagnostic(
-                    "video_record_failed",
-                    f"cage={cage_number}, output={state.recording_path}, reason={error}",
-                )
-                self.disabled_cages.add(cage_number)
-                self._close_writer(cage_number, terminate=True)
-
-        if now - self.last_stats_time >= self.stats_interval_seconds:
-            self._log_runtime_stats(now)
-            self.last_stats_time = now
-        time.sleep(0.002)
-
-    def _consume_latest_frames(self):
         with self.pending_lock:
-            pending = self.pending_frames
-            self.pending_frames = {}
+            packet = self.pending_frames.popleft() if self.pending_frames else None
+        if packet is not None:
+            self._ensure_session()
+            if packet.cage_number not in self.disabled_cages:
+                try:
+                    self._record_frame(packet)
+                except Exception as error:
+                    self.disabled_cages.add(packet.cage_number)
+                    self._error(f"video write failed: cage={packet.cage_number}, reason={error}")
+                    self._close_writer(packet.cage_number, failed=True)
+        else:
+            time.sleep(0.002)
+        self._sync_metadata()
+        now = time.monotonic()
+        if now - self._last_stats >= max(1.0, self.config.stats_interval_seconds):
+            self._emit_diagnostic("video_record_runtime", json.dumps(self._counters(), ensure_ascii=False))
+            self._last_stats = now
 
-        for cage_number, (cage_path, frame, timestamp) in pending.items():
-            state = self.writer_states.get(cage_number)
-            if state is None:
-                state = self._open_writer(cage_number, cage_path)
-                if state is None:
-                    self.disabled_cages.add(cage_number)
-                    continue
-                self.writer_states[cage_number] = state
-            state.last_frame = frame
-            state.last_frame_timestamp = timestamp
+    def _record_frame(self, packet: _CapturedFrame) -> None:
+        state = self.writer_states.get(packet.cage_number)
+        if state is not None and packet.monotonic_ns - state.start_monotonic_ns >= self.segment_ns:
+            self._close_writer(packet.cage_number)
+            if packet.cage_number in self.disabled_cages:
+                return
+            state = None
+        if state is None:
+            state = self._open_writer(packet)
+            self.writer_states[packet.cage_number] = state
+        if state.process.poll() is not None:
+            raise RuntimeError(f"encoder exited early (code {state.process.returncode}); see encoder_errors.log")
+        image = packet.frame
+        if image.ndim != 3 or image.shape[2] != 3 or image.dtype.name != "uint8":
+            raise ValueError("video input must be a uint8 BGR image")
+        data = memoryview(image.tobytes())
+        while data:
+            written = state.process.stdin.write(data)
+            if not written:
+                raise OSError("encoder pipe closed during frame write")
+            data = data[written:]
+        row = dict.fromkeys(FRAME_COLUMNS, "")
+        row.update(
+            group_id=packet.cage_number, cage_number=packet.cage_number,
+            a_path=state.relative_path, a_frame_idx=state.frame_count,
+            a_monotonic_ns=packet.monotonic_ns, a_utc_ns=packet.utc_ns,
+            a_capture_frame_id=packet.capture_frame_id if packet.capture_frame_id is not None else "",
+            a_camera_session_id=packet.camera_session_id if packet.camera_session_id is not None else "",
+        )
+        state.frame_count += 1
+        state.end_monotonic_ns, state.end_utc_ns = packet.monotonic_ns, packet.utc_ns
+        self._frames_writer.writerow(row)
+        self._frames_stream.flush()
+        self.recorded_frames[packet.cage_number] += 1
 
-    def _open_writer(self, cage_number: int, cage_path: str):
-        video_dir = Path(cage_path) / self.output_dir_name
-        video_dir.mkdir(parents=True, exist_ok=True)
-        session_name = datetime.fromtimestamp(self.session_timestamp).strftime("%Y_%m_%d_%H_%M_%S_%f")[:-3]
-        base_stem = f"video_{session_name}_cage{cage_number}"
-        output_path, recording_path = self._unique_output_paths(video_dir, base_stem)
-
+    def _open_writer(self, packet: _CapturedFrame) -> _WriterState:
+        cage = packet.cage_number
+        self.segment_numbers[cage] += 1
+        index = self.segment_numbers[cage]
+        relative = Path(f"group_{cage}") / "camera_0" / f"seg_{index:06d}.mkv"
+        path = self.session_dir / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
         command = [
-            self.ffmpeg_executable,
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgr24",
-            "-s:v",
-            f"{self.width}x{self.height}",
-            "-r",
-            f"{self.fps:g}",
-            "-i",
-            "-",
-            "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            str(self.config.preset or "ultrafast"),
-            "-tune",
-            "zerolatency",
-            "-b:v",
-            f"{self.bitrate_kbps}k",
-            "-maxrate",
-            f"{self.maxrate_kbps}k",
-            "-bufsize",
-            f"{self.bufsize_kbps}k",
-            "-g",
-            str(max(1, int(round(self.fps * self.fragment_seconds)))),
-            "-keyint_min",
-            str(max(1, int(round(self.fps * self.fragment_seconds)))),
-            "-sc_threshold",
-            "0",
-            "-threads",
-            str(self.encoder_threads),
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+frag_keyframe+empty_moov+default_base_moof",
-            "-y",
-            recording_path,
+            self.ffmpeg_executable, "-hide_banner", "-loglevel", "warning", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s:v", f"{self.width}x{self.height}",
+            "-r", f"{self.fps:g}", "-i", "pipe:0", "-an", "-c:v", self.config.encoder,
+            "-preset", self.config.preset, "-b:v", f"{max(1, self.config.bitrate_kbps)}k",
+            "-maxrate", f"{max(self.config.bitrate_kbps, self.config.maxrate_kbps)}k",
+            "-bufsize", f"{max(self.config.maxrate_kbps, self.config.bufsize_kbps)}k",
+            "-g", str(max(1, round(self.fps * min(2.0, self.config.segment_seconds)))),
+            "-bf", "0", "-threads", str(max(1, self.config.encoder_threads)), "-pix_fmt", "yuv420p",
         ]
-        creation_flags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
-        )
-        try:
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-                creationflags=creation_flags,
-            )
-        except Exception as error:
-            logger.error(f"FFmpeg process start failed: cage={cage_number}, reason={error}")
-            self._emit_diagnostic(
-                "video_record_failed",
-                f"cage={cage_number}, process_start_failed={error}",
-            )
-            return None
+        if self.config.encoder == "libx265":
+            command += ["-x265-params", f"pools=none:frame-threads={max(1, self.config.encoder_threads)}:log-level=error"]
+        command += ["-flush_packets", "1", "-cluster_time_limit", "1000", "-f", "matroska", "-y", str(path)]
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                   stderr=self._encoder_log, bufsize=0, creationflags=_creation_flags())
+        state = _WriterState(cage, index, path, relative.as_posix(), process, packet.monotonic_ns, packet.utc_ns)
+        self._segment_event(state, "opened", "open")
+        return state
 
-        logger.info(f"FFmpeg video output opened: cage={cage_number}, path={recording_path}")
-        self._emit_diagnostic(
-            "video_output_opened",
-            f"cage={cage_number}, recording_path={recording_path}, final_path={output_path}",
-        )
-        now = time.monotonic()
-        return _WriterState(
-            cage_number=cage_number,
-            output_path=output_path,
-            recording_path=recording_path,
-            process=process,
-            started_monotonic=now,
-            next_frame_due=now,
-        )
+    def _segment_event(self, state: _WriterState, event: str, status: str, code=None) -> None:
+        self._segments_writer.writerow({
+            "event": event, "group_id": state.cage_number, "cage_number": state.cage_number,
+            "camera_id": 0, "path": state.relative_path, "segment_index": state.segment_index,
+            "start_monotonic_ns": state.start_monotonic_ns, "end_monotonic_ns": state.end_monotonic_ns,
+            "start_utc_ns": state.start_utc_ns, "end_utc_ns": state.end_utc_ns,
+            "frame_count": state.frame_count, "byte_count": state.path.stat().st_size if state.path.exists() else 0,
+            "status": status, "encoder_return_code": code,
+        })
+        self._segments_stream.flush()
 
-    def _log_runtime_stats(self, now: float):
-        with self.pending_lock:
-            pending_count = len(self.pending_frames)
-        for cage_number, state in self.writer_states.items():
-            elapsed = max(now - state.started_monotonic, 0.001)
-            file_size_mb = self._file_size_mb(state.recording_path)
-            average_write_ms = (
-                state.write_seconds * 1000 / state.encoded_frames
-                if state.encoded_frames
-                else 0.0
-            )
-            message = (
-                f"cage={cage_number}, encoded_fps={state.encoded_frames / elapsed:.2f}, "
-                f"encoded_frames={state.encoded_frames}, "
-                f"submitted_frames={self.submitted_frames[cage_number]}, "
-                f"replaced_frames={self.replaced_frames[cage_number]}, "
-                f"write_avg_ms={average_write_ms:.2f}, pending_cages={pending_count}, "
-                f"file_size_mb={file_size_mb:.2f}, output={state.recording_path}"
-            )
-            logger.debug(f"FFmpeg video runtime: {message}")
-            self._emit_diagnostic("video_record_runtime", message)
-
-    def _close_writer(self, cage_number: int, terminate=False):
-        state = self.writer_states.pop(cage_number, None)
+    def _close_writer(self, cage: int, failed=False) -> None:
+        state = self.writer_states.pop(cage, None)
         if state is None:
             return
         try:
-            if state.process.stdin is not None and not state.process.stdin.closed:
-                state.process.stdin.close()
-        except Exception:
-            pass
-        if terminate and state.process.poll() is None:
-            try:
-                state.process.terminate()
-            except Exception:
-                pass
+            state.process.stdin.close()
+        except (BrokenPipeError, OSError):
+            failed = True
         try:
-            state.process.wait(timeout=3.0)
+            code = state.process.wait(timeout=max(0.1, self.config.close_timeout_seconds))
         except subprocess.TimeoutExpired:
+            state.process.kill()
+            code = state.process.wait(timeout=2)
+            failed = True
+        failed = failed or code != 0 or not state.path.exists() or state.path.stat().st_size == 0
+        if not failed:
             try:
-                state.process.kill()
-                state.process.wait(timeout=1.0)
-            except Exception:
-                pass
-        self._finalize_recording(state.recording_path, state.output_path)
-        self._log_final_state(state)
+                with state.path.open("r+b") as stream:
+                    os.fsync(stream.fileno())
+            except OSError as error:
+                failed = True
+                self._error(f"video segment sync failed: {state.relative_path}, reason={error}")
+        if failed:
+            self.disabled_cages.add(cage)
+            self._error(f"video segment seal failed: {state.relative_path}, code={code}; see encoder_errors.log")
+        self._segment_event(state, "closed", "failed" if failed else "sealed", code)
+        self._sync_metadata(force=True)
 
-    def _close_all_writers(self):
-        states = list(self.writer_states.values())
-        self.writer_states = {}
-        for state in states:
-            try:
-                if state.process.stdin is not None and not state.process.stdin.closed:
-                    state.process.stdin.close()
-            except Exception:
-                pass
+    def _counters(self) -> dict:
+        with self.pending_lock:
+            return {
+                "submitted_frames": dict(self.submitted_frames), "recorded_frames": dict(self.recorded_frames),
+                "sampled_out_frames": dict(self.sampled_out_frames), "queue_dropped_frames": dict(self.dropped_frames),
+                "pending_frames": len(self.pending_frames),
+            }
 
-        deadline = time.monotonic() + 5.0
-        for state in states:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                state.process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                try:
-                    state.process.terminate()
-                    state.process.wait(timeout=1.0)
-                except Exception:
-                    try:
-                        state.process.kill()
-                    except Exception:
-                        pass
-            self._finalize_recording(state.recording_path, state.output_path)
-            self._log_final_state(state)
-
-    def _log_final_state(self, state: _WriterState):
-        elapsed = max(time.monotonic() - state.started_monotonic, 0.001)
-        file_size_mb = self._file_size_mb(state.output_path)
-        message = (
-            f"cage={state.cage_number}, duration_seconds={elapsed:.1f}, "
-            f"encoded_frames={state.encoded_frames}, file_size_mb={file_size_mb:.2f}, "
-            f"output={state.output_path}"
-        )
-        logger.info(f"FFmpeg video finalized: {message}")
-        self._emit_diagnostic("video_record_finalized", message)
-
-    def _unique_output_paths(self, video_dir: Path, base_stem: str):
-        part_number = 1
-        while True:
-            stem = base_stem if part_number == 1 else f"{base_stem}_part{part_number}"
-            output_path = video_dir / f"{stem}.mp4"
-            recording_path = video_dir / f"{stem}.recording.mp4"
-            if not output_path.exists() and not recording_path.exists():
-                return str(output_path), str(recording_path)
-            part_number += 1
-
-    def _recover_existing_recordings(self):
-        if not self.recovery_root:
+    def _write_capture_meta(self) -> None:
+        if self.session_dir is None:
             return
-        root = Path(self.recovery_root)
-        if not root.exists():
+        meta = {
+            "format_version": 1, "layout": "single_camera_per_cage", "codec": "HEVC/H.265",
+            "container": "Matroska", "encoder": self.config.encoder, "ffmpeg_path": self.ffmpeg_executable,
+            "width": self.width, "height": self.height, "fps": self.fps,
+            "segment_seconds": self.config.segment_seconds, "fsync_interval_seconds": self.fsync_interval_seconds,
+            "start_utc_ns": self.start_utc_ns, "end_utc_ns": self.end_utc_ns,
+            "start_utc": _utc_text(self.start_utc_ns), "end_utc": _utc_text(self.end_utc_ns),
+            "timestamp_source": "host_after_capture_read", "frame_index_scope": "zero_based_per_segment",
+            "sampling": "capture_monotonic_ns; no repeated frames",
+            "status": ("failed" if self.errors else "completed_with_drops" if any(self.dropped_frames.values())
+                       else "completed") if self._finished else "recording",
+            "camera_groups": [{"group_id": cage, "cage_number": cage, "a_camera_id": 0, "b_camera_id": None}
+                              for cage in sorted(self.segment_numbers)],
+            "segment_counts": dict(self.segment_numbers), "counters": self._counters(), "errors": self.errors,
+        }
+        temporary = self.session_dir / "capture_meta.json.tmp"
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(meta, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, self.session_dir / "capture_meta.json")
+
+    def _sync_metadata(self, force=False) -> None:
+        if self.session_dir is None:
             return
+        now = time.monotonic()
+        if not force and now - self._last_sync < self.fsync_interval_seconds:
+            return
+        for stream in (self._frames_stream, self._segments_stream):
+            stream.flush()
+            os.fsync(stream.fileno())
+        self._write_capture_meta()
+        self._last_sync = now
 
-        video_directories = [
-            path
-            for path in root.rglob(self.output_dir_name)
-            if path.is_dir() and path.name.lower() == self.output_dir_name.lower()
-        ]
-        for video_dir in video_directories:
-            for recording_path in sorted(video_dir.glob("*.recording.mp4")):
-                final_name = recording_path.name.replace(".recording.mp4", ".mp4")
-                self._finalize_recording(str(recording_path), str(recording_path.with_name(final_name)))
-
-            # Recover files produced by the first recorder version, which wrote
-            # fragmented data directly to the final .mp4 name.
-            for video_path in sorted(video_dir.glob("video_*.mp4")):
-                if ".recording.mp4" in video_path.name:
-                    continue
-                if self._is_fragmented_mp4(str(video_path)):
-                    self._finalize_recording(str(video_path), str(video_path))
-
-    def _finalize_recording(self, recording_path: str, output_path: str):
-        if not os.path.isfile(recording_path) or os.path.getsize(recording_path) <= 0:
-            return False
-
-        same_path = os.path.abspath(recording_path) == os.path.abspath(output_path)
-        temp_output = f"{output_path}.recovering.mp4" if same_path else f"{output_path}.tmp.mp4"
+    def _finish_session(self) -> None:
+        if self._finished:
+            return
         try:
-            if os.path.exists(temp_output):
-                os.remove(temp_output)
-            command = [
-                self.ffmpeg_executable,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-fflags",
-                "+discardcorrupt",
-                "-i",
-                recording_path,
-                "-map",
-                "0:v:0",
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-                "-y",
-                temp_output,
-            ]
-            creation_flags = (
-                getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
-            )
-            result = subprocess.run(
-                command,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=120,
-                creationflags=creation_flags,
-            )
-            if result.returncode != 0 or not os.path.isfile(temp_output) or os.path.getsize(temp_output) <= 0:
-                reason = result.stderr.decode(errors="replace").strip()
-                logger.error(
-                    f"FFmpeg video finalize failed: input={recording_path}, "
-                    f"output={output_path}, reason={reason or result.returncode}"
-                )
-                self._emit_diagnostic(
-                    "video_finalize_failed",
-                    f"input={recording_path}, output={output_path}, reason={reason or result.returncode}",
-                )
-                return False
-
-            warning = result.stderr.decode(errors="replace").strip()
-            if warning:
-                logger.warning(
-                    f"FFmpeg recovered a truncated video tail: input={recording_path}, details={warning}"
-                )
-            os.replace(temp_output, output_path)
-            if not same_path and os.path.exists(recording_path):
-                os.remove(recording_path)
-            logger.info(f"FFmpeg video index finalized: path={output_path}")
-            self._emit_diagnostic(
-                "video_index_finalized",
-                f"input={recording_path}, output={output_path}, "
-                f"file_size_mb={self._file_size_mb(output_path):.2f}",
-            )
-            return True
+            for cage in list(self.writer_states):
+                try:
+                    self._close_writer(cage)
+                except Exception as error:
+                    self._error(f"video close failed: cage={cage}, reason={error}")
+            self.end_utc_ns = time.time_ns()
+            self._finished = True
+            self._sync_metadata(force=True)
+            self.finalization_succeeded = self.session_dir is not None and not self.errors
+            self._emit_diagnostic("video_record_finalized", f"output={self.session_dir}, success={self.finalization_succeeded}")
         except Exception as error:
-            logger.error(
-                f"FFmpeg video finalize exception: input={recording_path}, "
-                f"output={output_path}, reason={error}"
-            )
-            self._emit_diagnostic(
-                "video_finalize_failed",
-                f"input={recording_path}, output={output_path}, reason={error}",
-            )
-            return False
+            self._error(f"video metadata finalization failed: {error}")
         finally:
-            if os.path.exists(temp_output):
-                try:
-                    os.remove(temp_output)
-                except OSError:
-                    pass
-
-    @staticmethod
-    def _is_fragmented_mp4(path: str):
-        try:
-            with open(path, "rb") as file:
-                header = file.read(2 * 1024 * 1024)
-            return b"mvex" in header or b"moof" in header
-        except OSError:
-            return False
-
-    @staticmethod
-    def _file_size_mb(path: str):
-        try:
-            return os.path.getsize(path) / 1_000_000
-        except OSError:
-            return 0.0
+            for stream in (self._frames_stream, self._segments_stream, self._encoder_log):
+                if stream is not None:
+                    stream.close()

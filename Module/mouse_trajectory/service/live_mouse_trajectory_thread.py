@@ -76,6 +76,7 @@ from Module.mouse_trajectory.service.auto_mouse_trajectory import (
     solve_mouse_location,
 )
 from public.config_class.global_setting import global_setting
+from public.util.camera_resolution import visible_image_saving_enabled
 from public.entity.MyQThread import MyQThread
 
 
@@ -2013,7 +2014,7 @@ class MouseTrajectoryThread(MyQThread):
         solved: dict[str, Any] | None,
         status: str,
     ) -> bool:
-        if color_source_path is None:
+        if not visible_image_saving_enabled() or color_source_path is None:
             return False
         return self._submit_async_job(
             ("saved_color_annotation", int(cage_number)),
@@ -2199,6 +2200,8 @@ class MouseTrajectoryThread(MyQThread):
         image_source: Path | Any,
         debug_masks: dict[str, Any],
     ) -> None:
+        if not visible_image_saving_enabled():
+            return
         # Backpressure keeps memory bounded without silently skipping masks
         # from frames that completed segmentation.
         self.segmentation_write_slots.acquire()
@@ -2239,6 +2242,8 @@ class MouseTrajectoryThread(MyQThread):
         solved: dict[str, Any] | None,
         status: str,
     ) -> tuple[Path | None, Path | None]:
+        if not visible_image_saving_enabled():
+            return None, None
         if self.mouse_image_dlc_kmeans_enabled:
             return self._schedule_dlc_kmeans_candidate(
                 cage_number,
@@ -3047,7 +3052,7 @@ class MouseTrajectoryThread(MyQThread):
 
         debug_mask_indexes = (
             set(range(len(prediction_indexes)))
-            if self.xy_save_segmentation_debug
+            if self.xy_save_segmentation_debug and visible_image_saving_enabled()
             else set()
         )
 
@@ -4661,7 +4666,9 @@ class MouseTrajectoryThread(MyQThread):
                 / "mouse_images"
                 / "candidates"
             )
-            if self.mouse_image_dlc_kmeans_enabled or any(candidates_dir.glob("candidate_*.jpg")):
+            if visible_image_saving_enabled() and (
+                self.mouse_image_dlc_kmeans_enabled or any(candidates_dir.glob("candidate_*.jpg"))
+            ):
                 try:
                     mouse_image_summary = self._finalize_partial_mouse_image_hour(cage_number)
                 except Exception:

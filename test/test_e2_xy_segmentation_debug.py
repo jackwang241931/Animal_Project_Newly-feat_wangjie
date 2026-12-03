@@ -18,6 +18,16 @@ from Module.mouse_trajectory.service.live_mouse_trajectory_thread import MouseTr
 
 
 class E2XYSegmentationDebugTests(unittest.TestCase):
+    def setUp(self):
+        # Archive tests explicitly opt into the image mode; production now
+        # defaults to video-only capture.
+        saving = patch(
+            "Module.mouse_trajectory.service.live_mouse_trajectory_thread.visible_image_saving_enabled",
+            return_value=True,
+        )
+        saving.start()
+        self.addCleanup(saving.stop)
+
     @staticmethod
     def _make_predictor(sam_mask):
         predictor = object.__new__(E2XYPredictor)

@@ -826,10 +826,13 @@ class ExperimentConfigPage(QWidget):
                 self.save_cluster_images_checkbox = QCheckBox(
                     "保存DLC-KMeans聚类图片"
                 )
-                self.save_cluster_images_checkbox.setChecked(save_cluster_images)
+                from public.util.camera_resolution import visible_image_saving_enabled
+                image_saving = visible_image_saving_enabled()
+                self.save_cluster_images_checkbox.setChecked(save_cluster_images and image_saving)
+                self.save_cluster_images_checkbox.setEnabled(image_saving)
                 self.save_cluster_images_checkbox.setToolTip(
-                    "开启后收集YOLO检出小鼠的原始图像，按DLC-KMeans流程选取代表帧并保存；关闭后沿用原有标注图保存逻辑。\n"
-                    "设置保存到 config/camera_config.ini；运行中的轨迹服务会立即切换。"
+                    "开启后按DLC-KMeans流程选取代表帧并保存；关闭后保存标注图。"
+                    if image_saving else "当前仅保存 H.265 MKV 录像，不保存可见光图片。"
                 )
                 self.save_cluster_images_checkbox.toggled.connect(
                     self._on_save_cluster_images_toggled
