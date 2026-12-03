@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -38,12 +39,16 @@ class FFmpegVideoRecorderConfig:
     width: int = 640
     height: int = 360
     encoder: str = "libx265"
+    rate_control: str = "crf"
+    crf: float = 26.0
     bitrate_kbps: int = 100
     maxrate_kbps: int = 120
     bufsize_kbps: int = 240
-    preset: str = "ultrafast"
+    preset: str = "superfast"
+    keyframe_seconds: float = 2.0
+    bframes: int = 0
     encoder_threads: int = 1
-    segment_seconds: float = 60.0
+    segment_seconds: float = 600.0
     fsync_interval_seconds: float = 5.0
     max_pending_frames: int = 128
     close_timeout_seconds: float = 10.0
@@ -126,6 +131,16 @@ class FFmpegVideoRecorderThread(MyQThread):
         self.width = max(2, int(config.width) // 2 * 2)
         self.height = max(2, int(config.height) // 2 * 2)
         self.fps = max(float(config.fps), 0.1)
+        self.rate_control = str(config.rate_control).strip().lower()
+        if self.rate_control not in {"crf", "abr"}:
+            raise ValueError("video_rate_control must be crf or abr")
+        if not math.isfinite(config.crf) or not 0 <= config.crf <= 51:
+            raise ValueError("video_crf must be between 0 and 51")
+        if not math.isfinite(config.keyframe_seconds) or config.keyframe_seconds <= 0:
+            raise ValueError("video_keyframe_seconds must be positive")
+        if not 0 <= config.bframes <= 16:
+            raise ValueError("video_bframes must be between 0 and 16")
+        self.keyframe_frames = max(1, round(self.fps * config.keyframe_seconds))
         self.segment_ns = max(1, int(float(config.segment_seconds) * 1_000_000_000))
         self.fsync_interval_seconds = max(0.01, float(config.fsync_interval_seconds))
         self.max_pending_frames = max(1, int(config.max_pending_frames))
@@ -166,6 +181,8 @@ class FFmpegVideoRecorderThread(MyQThread):
                 self._availability_error = "ffmpeg executable was not found"
             elif self.config.encoder != "libx265" and not self.config.encoder.startswith("hevc_"):
                 self._availability_error = "video_encoder must be an HEVC/H.265 encoder"
+            elif self.rate_control == "crf" and self.config.encoder != "libx265":
+                self._availability_error = "CRF mode requires video_encoder=libx265"
             else:
                 try:
                     result = subprocess.run(
@@ -354,14 +371,27 @@ class FFmpegVideoRecorderThread(MyQThread):
             self.ffmpeg_executable, "-hide_banner", "-loglevel", "warning", "-nostdin",
             "-f", "rawvideo", "-pix_fmt", "bgr24", "-s:v", f"{self.width}x{self.height}",
             "-r", f"{self.fps:g}", "-i", "pipe:0", "-an", "-c:v", self.config.encoder,
-            "-preset", self.config.preset, "-b:v", f"{max(1, self.config.bitrate_kbps)}k",
-            "-maxrate", f"{max(self.config.bitrate_kbps, self.config.maxrate_kbps)}k",
-            "-bufsize", f"{max(self.config.maxrate_kbps, self.config.bufsize_kbps)}k",
-            "-g", str(max(1, round(self.fps * min(2.0, self.config.segment_seconds)))),
-            "-bf", "0", "-threads", str(max(1, self.config.encoder_threads)), "-pix_fmt", "yuv420p",
+            "-preset", self.config.preset,
+        ]
+        if self.rate_control == "crf":
+            command += ["-crf", f"{self.config.crf:g}"]
+        else:
+            command += [
+                "-b:v", f"{max(1, self.config.bitrate_kbps)}k",
+                "-maxrate", f"{max(self.config.bitrate_kbps, self.config.maxrate_kbps)}k",
+                "-bufsize", f"{max(self.config.maxrate_kbps, self.config.bufsize_kbps)}k",
+            ]
+        command += [
+            "-g", str(self.keyframe_frames), "-keyint_min", str(self.keyframe_frames),
+            "-bf", str(self.config.bframes), "-threads", str(max(1, self.config.encoder_threads)),
+            "-pix_fmt", "yuv420p",
         ]
         if self.config.encoder == "libx265":
-            command += ["-x265-params", f"pools=none:frame-threads={max(1, self.config.encoder_threads)}:log-level=error"]
+            command += ["-x265-params", (
+                f"pools=none:frame-threads={max(1, self.config.encoder_threads)}:log-level=error:"
+                f"keyint={self.keyframe_frames}:min-keyint={self.keyframe_frames}:scenecut=0:"
+                f"bframes={self.config.bframes}"
+            )]
         command += ["-flush_packets", "1", "-cluster_time_limit", "1000", "-f", "matroska", "-y", str(path)]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                    stderr=self._encoder_log, bufsize=0, creationflags=_creation_flags())
@@ -423,6 +453,13 @@ class FFmpegVideoRecorderThread(MyQThread):
             "format_version": 1, "layout": "single_camera_per_cage", "codec": "HEVC/H.265",
             "container": "Matroska", "encoder": self.config.encoder, "ffmpeg_path": self.ffmpeg_executable,
             "width": self.width, "height": self.height, "fps": self.fps,
+            "rate_control": self.rate_control, "preset": self.config.preset,
+            "crf": self.config.crf if self.rate_control == "crf" else None,
+            "target_bitrate_kbps": self.config.bitrate_kbps if self.rate_control == "abr" else None,
+            "maxrate_kbps": self.config.maxrate_kbps if self.rate_control == "abr" else None,
+            "bufsize_kbps": self.config.bufsize_kbps if self.rate_control == "abr" else None,
+            "keyframe_interval_seconds": self.config.keyframe_seconds,
+            "keyframe_interval_frames": self.keyframe_frames, "bframes": self.config.bframes,
             "segment_seconds": self.config.segment_seconds, "fsync_interval_seconds": self.fsync_interval_seconds,
             "start_utc_ns": self.start_utc_ns, "end_utc_ns": self.end_utc_ns,
             "start_utc": _utc_text(self.start_utc_ns), "end_utc": _utc_text(self.end_utc_ns),
