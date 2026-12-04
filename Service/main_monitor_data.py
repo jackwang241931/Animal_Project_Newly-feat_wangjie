@@ -36,6 +36,9 @@ from public.entity.send_message import Send_Message
 from public.function.Modbus.Modbus_Type import Modbus_Slave_Type, Modbus_Slave_Send_Messages_Senior_Data, Others_Tables, Modbus_Slave_Ids
 from public.function.Modbus.New_Mod_Bus import ModbusRTUMasterNew
 from public.function.cage_control_commands import build_cage_control_command
+from Service.flow_control_service import FlowControlService
+from public.function.ufc_flow_control import control_options
+from public.util.project_paths import resolve_project_path
 from public.function.Monitor_data_storage.DataStorage import StorageResult, store_data_with_result, DataItem
 from public.function.Monitor_data_storage.metabolism import (
     METABOLISM_COLUMNS,
@@ -104,6 +107,112 @@ _health_reporters_lock = threading.RLock()
 _health_last_success_report_at = {}
 _ufc_emergency_shutdown_thread = None
 ufc_ugc_zos_thread = None
+_flow_control_service = None
+
+
+def _flow_control_guard(action):
+    if global_setting.get_setting("application_shutdown_requested", False) or global_setting.get_setting("ufc_emergency_shutdown_active", False):
+        raise RuntimeError("程序正在关闭，流量操作已取消")
+    phase = global_setting.get_setting("flow_control_lifecycle", "not_started")
+    if phase in {"starting", "stopping"}:
+        raise RuntimeError("实验正在启动或停止，请等待流程完成")
+    controller = ufc_ugc_zos_thread
+    if global_setting.get_setting("is_calibrating", False) or (controller is not None and getattr(controller, "standalone_calibration_active", False)):
+        raise RuntimeError("校准期间暂不执行手动流量操作")
+    if _environment_module_only_enabled():
+        raise RuntimeError("仅环境模块模式未启用气路")
+    setting = global_setting.get_setting("experiment_setting", None)
+    selection = gas_module_selection(setting)
+    if selection["profiles"] and not selection["enabled"]:
+        raise RuntimeError("本实验未启用完整气路模块")
+    if action in {"pump", "ufc_enable"} and phase in {"running", "monitoring"}:
+        raise RuntimeError("实验运行期间由现有流程管理UFC和气泵开关")
+
+
+def _cancel_flow_controls(phase=None):
+    if phase is not None:
+        global_setting.set_setting("flow_control_lifecycle", phase)
+    if _flow_control_service is not None:
+        _flow_control_service.cancel()
+
+
+def _flow_defaults_saved(values):
+    config = copy.deepcopy(global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {})
+    config.setdefault("UFC", {}).update({f"flow_setpoint_channel_{channel}": value for channel, value in values.items()})
+    global_setting.set_setting("UFC_UGC_ZOS_config", config)
+
+
+def _flow_exchange(command):
+    sender = send_thread
+    if sender is None or not sender.isRunning() or sender.modbus is None:
+        raise RuntimeError("串口发送线程未就绪，请确认端口和后台采集服务")
+    _check_flow_command(command)
+    result_queue = queue.Queue(maxsize=1)
+    timeout = control_options(global_setting.get_setting("UFC_UGC_ZOS_config", {}))["command_timeout_seconds"]
+    queued = dict(command, _internal_result_queue=result_queue, flow_deadline=time.monotonic() + timeout)
+    sender.add_message(message={"message": queued}, urgent=True, origin="flow_control")
+    while True:
+        _flow_control_service.check_command(command)
+        remaining = queued["flow_deadline"] - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("等待UFC流量操作响应超时")
+        try:
+            result = result_queue.get(timeout=min(0.1, remaining))
+            if not result.get("success"):
+                raise RuntimeError(result.get("detail") or "设备未返回有效响应")
+            return result.get("response_hex")
+        except queue.Empty:
+            continue
+
+
+def _check_flow_command(command):
+    _flow_control_service.check_command(command)
+    if command.get("port") != global_setting.get_setting("port", None):
+        raise RuntimeError("串口已改变，流量指令已取消")
+    if command["flow_action"] == "set":
+        profiles = gas_module_selection(global_setting.get_setting("experiment_setting", None))["profiles"]
+        channel = command.get("flow_channel")
+        if profiles and channel != 9 and channel not in profiles:
+            raise RuntimeError("该笼位未启用，流量设定未发送")
+
+
+def _send_flow_command_now(modbus, command):
+    """Check again under the same lock used by gas startup and shutdown."""
+    serial_lock = global_setting.get_setting("serial_lock", None)
+    acquired = False
+    try:
+        if serial_lock is not None:
+            remaining = command["flow_deadline"] - time.monotonic()
+            if remaining <= 0 or not serial_lock.acquire(timeout=remaining):
+                raise RuntimeError("等待共享串口锁超时，流量指令已取消")
+            acquired = True
+        _check_flow_command(command)
+        if time.monotonic() > command["flow_deadline"]:
+            raise RuntimeError("流量指令已超时，取消发送")
+        if command["flow_action"] in {"pump", "ufc_enable"} and command["data"][-2:] == ["00", "FF"]:
+            global_setting.set_setting("flow_control_hardware_touched", True)
+        return modbus.send_command(
+            slave_id=command["slave_id"], function_code=command["function_code"],
+            data_hex_list=command["data"], is_parse_response=False,
+        )
+    finally:
+        if acquired:
+            serial_lock.release()
+
+
+def _submit_flow_control(request):
+    global _flow_control_service
+    if _flow_control_service is None:
+        _flow_control_service = FlowControlService(
+            exchange=_flow_exchange,
+            publish=lambda payload: _send_main_window_status("flow_control_response", payload),
+            guard=_flow_control_guard,
+            port_provider=lambda: global_setting.get_setting("port", None),
+            config_path=resolve_project_path("config/UFC_UGC_ZOS_Test.ini"),
+            audit_directory=resolve_project_path("log/flow_control"),
+            defaults_saved=_flow_defaults_saved,
+        )
+    _flow_control_service.submit(request)
 
 
 def _stop_ufc_activity_before_emergency_command():
@@ -156,6 +265,8 @@ def _ufc_shutdown_writes_required():
     send UFC commands: some controllers change hardware state when the port is
     opened or when an unsolicited system-off write is received.
     """
+    if global_setting.get_setting("flow_control_hardware_touched", False):
+        return True
     controller = ufc_ugc_zos_thread
     if controller is not None:
         if getattr(controller, "standalone_calibration_active", False):
@@ -1266,6 +1377,7 @@ class read_queue_data_Thread(MyQThread):
                             self.send_thread.add_message(message=message.data, urgent=True, origin=message.origin)
                             pass
                     case 'set_port':
+                        _cancel_flow_controls()
                         global port_use,send_thread
                         port_use=message.data
                         global_setting.set_setting("port", port_use)
@@ -1334,6 +1446,14 @@ class read_queue_data_Thread(MyQThread):
                                     "message": f"指令未发送：{error}",
                                 },
                             )
+                    case 'flow_control':
+                        _submit_flow_control(message.data)
+                    case 'flow_control_state':
+                        phase = str(message.data or "")
+                        if phase in {"starting", "stopping"}:
+                            _cancel_flow_controls(phase)
+                        else:
+                            global_setting.set_setting("flow_control_lifecycle", phase)
                     case 'start':
                         if (
                                 ufc_ugc_zos_thread is not None
@@ -1378,6 +1498,7 @@ class read_queue_data_Thread(MyQThread):
                             logger.critical(
                                 f"启动命令确认校准模式: {startup_calibration_mode}"
                             )
+                        _cancel_flow_controls("starting")
                         try:
                             start()
                         except Exception as e:
@@ -1413,6 +1534,7 @@ class read_queue_data_Thread(MyQThread):
                     case 'pause':
                         pause()
                     case 'stop':
+                        _cancel_flow_controls("stopping")
                         data = message.data
                         if data is not None:
                             global_setting.set_setting("stop_experiment_time",
@@ -2042,7 +2164,9 @@ class Send_thread(MyQThread):
 
                             logger.debug(f"{self.name}接收到查询报文。正在发送查询报文：{send_message}")
                             is_write_only = bool(send_message.get('write_only', False))
-                            if is_write_only:
+                            if send_message.get("flow_control_raw"):
+                                response, response_hex, send_state, return_data = _send_flow_command_now(self.modbus, send_message)
+                            elif is_write_only:
                                 response, response_hex, send_state, return_data = (
                                     self.modbus.send_command_without_response(
                                         slave_id=send_message['slave_id'],
@@ -2061,7 +2185,7 @@ class Send_thread(MyQThread):
                             final_return_data = response_return_data
                             # 响应报文是正确的，即发送状态时正确的 进行解析响应报文
                             parser_message=""
-                            if send_state and not is_write_only:
+                            if send_state and not is_write_only and not send_message.get("flow_control_raw"):
                                 return_data, parser_message = self.modbus.parse_response(response=response,
                                                                                          response_hex=response.hex(),
                                                                                          send_state=True,
@@ -3343,6 +3467,7 @@ def main(q, send_message_q, health_snapshot_queue=None,
     # 系统退出
     return app.exec()
 def start():
+    _cancel_flow_controls("starting")
     logger.info(f"{'-' * 30}monitor_data_run{'-' * 30}")
     global MESSAGE_BATCH_SIZE, total_messages_processed,gids
     MESSAGE_BATCH_SIZE = 0
@@ -3830,6 +3955,7 @@ def _force_shutdown_food_trough_current_off():
 
 
 def stop():
+    _cancel_flow_controls("stopping")
     logger.info(f"{'-' * 30}monitor_data_stop{'-' * 30}")
     global lighting_schedule_thread
     monitor_stop_succeeded = True
@@ -4004,6 +4130,7 @@ def stop_modbus():
     if global_setting.get_setting("application_shutdown_serial_closed", False):
         return
 
+    _cancel_flow_controls("stopping")
     global_setting.set_setting("application_shutdown_requested", True)
     global_setting.set_setting("calibration_cancel_requested", True)
     # Send_Message checks this flag after it acquires the serial lock, so every
