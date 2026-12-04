@@ -29,7 +29,7 @@ def cumulative_amount(initial, current):
     initial, current = numeric_weight(initial), numeric_weight(current)
     if initial is None or current is None:
         return None
-    return round(initial - current, 6)
+    return round(max(0.0, initial - current), 6)
 
 
 def _first_weight(connection, table, column, cage=None):
@@ -56,6 +56,16 @@ def _first_weight(connection, table, column, cage=None):
 
 def load_consumption_baselines(connection, cages=None):
     """Read fixed baselines; recover old experiments from their complete stored history."""
+    from public.function.weight.weight_preprocessing import has_weight_preprocessing, STATE_TABLE
+    if has_weight_preprocessing(connection):
+        import json
+        sources = {module: source for source, module in WEIGHT_SOURCES.items()}
+        result = {}
+        for cage, module, state_json in connection.execute(f'SELECT cage,module,state_json FROM {STATE_TABLE}'):
+            state = json.loads(state_json)
+            if module in sources and state["baseline"] is not None and (cages is None or cage in cages):
+                result[(cage, sources[module])] = (state["baseline"], state["tare_ts"])
+        return result
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     wanted = set(cages) if cages is not None else {
         int(match.group(1)) for table in tables
@@ -97,6 +107,11 @@ def load_consumption_baselines(connection, cages=None):
 
 def record_consumption_baseline(connection, cage, module):
     """Persist the first successful raw reading once, including after a process restart."""
+    from public.function.weight.weight_preprocessing import load_weight_preprocess_config
+    if load_weight_preprocess_config().enabled:
+        # The acquisition preprocessor establishes a stable zero automatically
+        # instead of freezing the first (possibly unstable/loaded) sample.
+        return False
     source = next((source for source, name in WEIGHT_SOURCES.items() if name == module), None)
     if source is None:
         return False

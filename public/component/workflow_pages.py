@@ -79,6 +79,7 @@ from public.util.epoch_display import (
     prepare_epoch_display,
 )
 from public.util.consumption import load_consumption_baselines
+from public.function.weight.weight_preprocessing import has_weight_preprocessing, project_weight_rows, SAMPLE_TABLE
 from Module.mouse_trajectory.paths import EXPORT_DIR as TRAJECTORY_EXPORT_DIR
 from Module.new_monitor_data.ui.custom.table.TableCellDetailDialog import CellDetailDialog
 from Module.mouse_trajectory_analysis.analysis_core import (
@@ -1898,6 +1899,7 @@ class DataViewPage(_BaseWorkflowPage):
             [descriptions.get(column, column) for column in column_names],
             [record for _cage_number, record in records],
             baselines=consumption_baselines,
+            connection=connection,
         )
         rows = []
         for record in display_rows:
@@ -1925,7 +1927,9 @@ class DataViewPage(_BaseWorkflowPage):
                 return [], []
             titles = list(result.get("columns_title", columns))
             config = load_weight_postprocess_config()
-            if config.display_fitted_weight and EPOCH_WEIGHT_COLUMN_KEY in columns:
+            with handle.sqlite_manager.get_connection() as connection:
+                preprocessed = has_weight_preprocessing(connection)
+            if config.display_fitted_weight and EPOCH_WEIGHT_COLUMN_KEY in columns and not preprocessed:
                 history = handle.query_epoch_weight_rows(gid)
                 fitted = fit_epoch_weight_rows(
                     history,
@@ -1940,10 +1944,11 @@ class DataViewPage(_BaseWorkflowPage):
             if consumption_baselines is None:
                 with handle.sqlite_manager.get_connection() as connection:
                     consumption_baselines = load_consumption_baselines(connection)
-            columns, titles, records = prepare_epoch_display(
-                columns, titles, records, baselines=consumption_baselines,
-                fallback_cage=gid if gid != -1 else None,
-            )
+            with handle.sqlite_manager.get_connection() as connection:
+                columns, titles, records = prepare_epoch_display(
+                    columns, titles, records, baselines=consumption_baselines,
+                    fallback_cage=gid if gid != -1 else None, connection=connection, table_name=table,
+                )
             rows = []
             for record in records:
                 values = (
@@ -6287,6 +6292,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
                             ).fetchone()
                             if row:
                                 measurements.update(zip(columns, row))
+                                measurements = project_weight_rows(connection, [measurements], table, self.selected_channel)[0]
             except (OSError, sqlite3.Error):
                 pass
         return measurements
@@ -6313,19 +6319,27 @@ class DataAnalysisPage(_BaseWorkflowPage):
         metadata = self._channel_bio_metadata()
         aliases = {
             "weight": ("WM_weight_num", "weight_num", "body_weight", "称重"),
-            "food": ("DWM_weight_num", "food_num", "food", "食物重量", "饮食"),
-            "water": ("EM_weight_num", "water_num", "water", "饮水重量", "饮水"),
+            "food": ("cumulative_food_amount", "进食累积量(g)", "DWM_weight_num", "food_num", "food", "食物重量", "饮食"),
+            "water": ("cumulative_drinking_amount", "饮水累积量(g)", "EM_weight_num", "water_num", "water", "饮水重量", "饮水"),
             "movement": ("ENM_running_wheel_num", "running_wheel_num", "运动计数", "跑轮", "运动"),
             "temperature": ("body_temperature", "core_body_temperature", "tmp_hs_max", "红外", "体温"),
             "behavior": ("behavior", "behavior_label", "action", "行为"),
         }
+        # A present-but-missing processed value must not fall back to a raw
+        # container/platform weight and masquerade as consumption/body weight.
+        if "processed_body_weight" in measurements or "有效体重(g)" in measurements:
+            aliases["weight"] = ("processed_body_weight", "有效体重(g)")
+        if "cumulative_food_amount" in measurements or "进食累积量(g)" in measurements:
+            aliases["food"] = ("cumulative_food_amount", "进食累积量(g)")
+        if "cumulative_drinking_amount" in measurements or "饮水累积量(g)" in measurements:
+            aliases["water"] = ("cumulative_drinking_amount", "饮水累积量(g)")
         rer_value = self._latest_measurement_from_mapping(
             measurements, "rer_rq_filtered", "rer_rq", "RER", "RQ", "respiratory_exchange_ratio"
         )
         values = {
             "weight": self._bio_value_text(self._latest_measurement_from_mapping(measurements, *aliases["weight"]), " g"),
             "food": self._bio_value_text(self._latest_measurement_from_mapping(measurements, *aliases["food"]), " g"),
-            "water": self._bio_value_text(self._latest_measurement_from_mapping(measurements, *aliases["water"]), " mL"),
+            "water": self._bio_value_text(self._latest_measurement_from_mapping(measurements, *aliases["water"]), " g"),
             "rer": self._bio_value_text(rer_value),
             "movement": self._bio_value_text(self._latest_measurement_from_mapping(measurements, *aliases["movement"]), " 计数"),
             "behavior": _text(self._latest_measurement_from_mapping(measurements, *aliases["behavior"]), "None"),
@@ -6421,6 +6435,19 @@ class DataAnalysisPage(_BaseWorkflowPage):
         try:
             with closing(sqlite3.connect(str(db_path))) as connection:
                 selected = sorted(channels)
+                if metric_index in {0, 1} and has_weight_preprocessing(connection):
+                    module, value_column = ("WM", "filtered_weight") if metric_index == 0 else ("DWM", "cumulative_amount")
+                    for channel in selected:
+                        query = f'SELECT sample_ts,{value_column} FROM {SAMPLE_TABLE} WHERE cage=? AND module=?'
+                        params = [channel, module]
+                        if time_range is not None:
+                            query += ' AND sample_ts>=? AND sample_ts<=?'
+                            params.extend(time_range)
+                        query += ' ORDER BY sample_ts'
+                        series = [(str(ts), float(value)) for ts, value in connection.execute(query, params) if value is not None]
+                        if series:
+                            channel_series.append((f"CH{channel:02d}", extrema_preview(series, preview_limit) if preview_limit is not None else series))
+                    return channel_series
                 for channel in selected:
                     table = f"Epoch_data_cage_{channel}"
                     exists = connection.execute(

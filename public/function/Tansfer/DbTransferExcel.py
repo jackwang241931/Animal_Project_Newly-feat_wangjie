@@ -19,6 +19,7 @@ from public.util.epoch_display import (
     flow_display_value,
 )
 from public.util.consumption import cage_number, cumulative_amount, load_consumption_baselines
+from public.function.weight.weight_preprocessing import has_weight_preprocessing, project_weight_rows, DISPLAY_COLUMNS
 
 
 class DbTransferExcel():
@@ -186,6 +187,14 @@ class DbTransferExcel():
 
         df = df.copy()
         export_col_mapping = dict(col_mapping)
+        with self.handler.sqlite_manager.get_connection() as connection:
+            preprocessed = has_weight_preprocessing(connection)
+            if preprocessed and not df.empty:
+                records = project_weight_rows(connection, df.to_dict("records"), table_name)
+                for record in records:
+                    record.pop("_weight_preprocessed", None)
+                df = pd.DataFrame(records, index=df.index)
+                export_col_mapping.update(dict(DISPLAY_COLUMNS))
         export_col_mapping.update(self.EPOCH_DISPLAY_DESCRIPTIONS)
         for key, title in FLOW_DISPLAY_TITLES.items():
             if key in df.columns:
@@ -196,7 +205,7 @@ class DbTransferExcel():
             if key not in df.columns:
                 position = list(df.columns).index(source) + 1 if source in df.columns else len(df.columns)
                 df.insert(position, key, None)
-            if source in df.columns:
+            if source in df.columns and not preprocessed:
                 baselines = getattr(self, "_consumption_baselines", {})
                 fallback_cage = cage_number(table_name.rsplit("_", 1)[-1])
                 cages = df["mouse_cage_number"] if "mouse_cage_number" in df.columns else [fallback_cage] * len(df)

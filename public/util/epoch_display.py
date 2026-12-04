@@ -31,14 +31,21 @@ def flow_display_value(value, source_title=""):
     return number * factor
 
 
-def prepare_epoch_display(columns, titles, rows, baselines=None, fallback_cage=None):
+def prepare_epoch_display(columns, titles, rows, baselines=None, fallback_cage=None, connection=None, table_name=None):
     """Project readable units and baseline-minus-current amounts without changing raw records."""
     columns = list(columns)
     if not columns:
         return [], [], list(rows)
     title_by_key = {key: titles[index] if index < len(titles) else key
                     for index, key in enumerate(columns)}
-    display_rows = [dict(row) for row in rows]
+    from public.function.weight.weight_preprocessing import project_weight_rows, DISPLAY_COLUMNS
+    display_rows = (project_weight_rows(connection, rows, table_name, fallback_cage)
+                    if connection is not None else [dict(row) for row in rows])
+    if any(row.get("_weight_preprocessed") for row in display_rows):
+        for key, title in DISPLAY_COLUMNS:
+            if key not in columns:
+                columns.append(key)
+            title_by_key[key] = title
     for key, title in FLOW_DISPLAY_TITLES.items():
         if key not in columns:
             continue
@@ -55,7 +62,9 @@ def prepare_epoch_display(columns, titles, rows, baselines=None, fallback_cage=N
             columns.insert(insert_at, key)
         title_by_key[key] = title
         for row in display_rows:
-            if baselines is None:
+            if row.get("_weight_preprocessed"):
+                row.setdefault(key, None)
+            elif baselines is None:
                 row.setdefault(key, None)
             else:
                 cage = cage_number(row.get("mouse_cage_number"), fallback_cage)

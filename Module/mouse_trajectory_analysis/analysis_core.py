@@ -329,6 +329,8 @@ COMPARISON_FIELD_ALIASES = {
     # These aliases preserve the existing Excel export names and also support
     # the internal database names used by older exported workbooks.
     "weight": (
+        "有效体重(g)",
+        "processed_body_weight",
         "称重重量测量值(g)",
         "体重",
         "称重（g）",
@@ -336,6 +338,8 @@ COMPARISON_FIELD_ALIASES = {
         "weight_num",
     ),
     "food": (
+        "进食累积量(g)",
+        "cumulative_food_amount",
         "食物重量测量值(g)",
         "累计进食量",
         "饮食（g）",
@@ -418,6 +422,13 @@ def load_monitor_workbook_bundle(
                 key: _find_columns(header_map, aliases)
                 for key, aliases in COMPARISON_FIELD_ALIASES.items()
             }
+            for key, authoritative in (
+                ("weight", ("有效体重(g)", "processed_body_weight")),
+                ("food", ("进食累积量(g)", "cumulative_food_amount")),
+            ):
+                indexes = _find_columns(header_map, authoritative)
+                if indexes:
+                    field_indexes[key] = indexes
             has_comparison_fields = time_index is not None and any(field_indexes.values())
             channel_series = raw_series.setdefault(channel, {}) if has_comparison_fields else {}
             for row_number, row in enumerate(iterator, start=2):

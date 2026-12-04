@@ -47,6 +47,7 @@ from public.function.Monitor_data_storage.metabolism import (
 from public.function.promise.AsyPromise import AsyPromise
 from public.system_health import HealthPolicy, HealthReporter
 from public.function.weight.weight_series_formatter import format_weight_series_for_storage
+from public.function.weight.weight_preprocessing import process_weight_message, load_weight_preprocess_config
 from public.function.weight.weight_window_assembler import (
     WEIGHT_POINTS_NEWEST_FIRST,
     WEIGHT_POINTS_OLDEST_FIRST,
@@ -1734,6 +1735,7 @@ class Store_Thread(MyQThread):
 
     def __init__(self, name):
         self.handle = None
+        self._weight_preprocess_config = None
         super().__init__(name)
 
     def run(self):
@@ -1813,6 +1815,18 @@ class Store_Thread(MyQThread):
 
 
             success,error = self.handle.insert_data(data)
+            if success and data.get("module_name") in {"DWM", "EM", "WM", "WeightBackfill"}:
+                if self._weight_preprocess_config is None:
+                    self._weight_preprocess_config = load_weight_preprocess_config()
+                with self.handle.sqlite_manager.execute_transaction() as cursor:
+                    cursor.execute("SAVEPOINT weight_preprocess")
+                    try:
+                        process_weight_message(cursor.connection, data, self._weight_preprocess_config)
+                        cursor.execute("RELEASE weight_preprocess")
+                    except Exception:
+                        cursor.execute("ROLLBACK TO weight_preprocess")
+                        cursor.execute("RELEASE weight_preprocess")
+                        raise
 
 
         except Exception as e:
