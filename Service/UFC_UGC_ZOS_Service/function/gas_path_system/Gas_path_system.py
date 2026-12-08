@@ -35,6 +35,7 @@ from public.function.Monitor_data_storage.DataStorage import store_data_with_res
 from public.function.promise.AsyPromise import AsyPromise
 from public.function.Modbus.response_match import matches_ufc_status_response
 from public.function.ufc_flow_control import confirmed_flow_setpoints
+from public.util.experiment_module_selection import enabled_cages_for_module
 from public.util.number_util import number_util
 from public.util.string_util import String_util
 from public.util.time_util import time_util
@@ -218,8 +219,15 @@ class UFC_gas_path_system_start_thread(MyQThread):
     def _flow_setpoint_config():
         ufc_config = (global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {}).get("UFC", {})
         confirmed = confirmed_flow_setpoints(global_setting.get_setting("port", None))
+        selected_cages = set(enabled_cages_for_module(
+            global_setting.get_setting("experiment_setting", None), "UFC"
+        ))
         setpoints = []
         for channel, default in enumerate(UFC_FLOW_SETPOINT_DEFAULTS, start=1):
+            # Cage selection controls channels 1..8; REF (9) keeps its own setting.
+            if channel < 9 and channel not in selected_cages:
+                setpoints.append(0)
+                continue
             raw_value = confirmed.get(channel, ufc_config.get(f"flow_setpoint_channel_{channel}", default))
             try:
                 value = int(raw_value)
