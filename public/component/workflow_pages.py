@@ -48,7 +48,6 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from public.component.analysis_export_widgets import ChartImageDialog
-from public.component.flow_control_widget import FlowControlWidget
 from public.component.analysis_performance import extrema_preview, sleep_preview, sleep_segments
 from public.component.live_analysis_snapshot import LiveDatabaseSnapshotLoader
 from public.component.historical_monitor_data import HistoricalMonitorSource, HistoricalMonitorTable
@@ -80,7 +79,6 @@ from public.util.epoch_display import (
     prepare_epoch_display,
 )
 from public.util.consumption import load_consumption_baselines
-from public.util.experiment_module_selection import channel_module_enabled
 from public.function.weight.weight_preprocessing import has_weight_preprocessing, project_weight_rows, SAMPLE_TABLE
 from Module.mouse_trajectory.paths import EXPORT_DIR as TRAJECTORY_EXPORT_DIR
 from Module.new_monitor_data.ui.custom.table.TableCellDetailDialog import CellDetailDialog
@@ -703,13 +701,6 @@ class ExperimentControlPage(_BaseWorkflowPage):
         self.summary_cards.append(action_card)
         layout.addWidget(calibration_card)
 
-        self.flow_control = FlowControlWidget(
-            self._flow_control_context,
-            lambda request: self._send_monitor_command("flow_control", request),
-            self,
-        )
-        layout.addWidget(self.flow_control)
-
         cage_card = QFrame(); cage_card.setProperty("card", True)
         cage_box = QVBoxLayout(cage_card); cage_box.setContentsMargins(14, 12, 14, 12)
         cage_box.setSpacing(10)
@@ -845,28 +836,6 @@ class ExperimentControlPage(_BaseWorkflowPage):
             self.operation_hint.setText(f"后台命令发送失败：{error}")
             return False
         return True
-
-    def _flow_control_context(self):
-        context = _provider_value(self._context_provider)
-        phase = getattr(context.get("experiment_status"), "value", context.get("experiment_status", "unknown"))
-        setting = global_setting.get_setting("experiment_setting", None)
-        groups = getattr(setting, "groups", []) or []
-        cages = list(range(1, 9)) if not groups else []
-        for group in groups:
-            try:
-                cage = int(group.id)
-            except (TypeError, ValueError):
-                continue
-            if 1 <= cage <= 8 and bool(getattr(group, "is_selected", False)) and channel_module_enabled(setting, cage, "UFC"):
-                cages.append(cage)
-        return {
-            "port": global_setting.get_setting("port", None),
-            "backend_ready": global_setting.get_setting("send_message_queue", None) is not None,
-            "experiment_status": str(phase),
-            "calibrating": bool(self._active_calibrations or self._stopping_calibrations or self._standalone_calibration_kind or self._combined_calibration),
-            "gas_enabled": not global_setting.get_setting("environment_module_only", False) and bool(cages),
-            "enabled_cages": cages,
-        }
 
     def _refresh_cage_controls(self) -> None:
         setting = global_setting.get_setting("experiment_setting", None)
@@ -1374,7 +1343,6 @@ class ExperimentControlPage(_BaseWorkflowPage):
     def refresh(self) -> None:
         context = _provider_value(self._context_provider)
         self._refresh_cage_controls()
-        self.flow_control.refresh_context()
         raw_status = getattr(
             context.get("experiment_status", "unknown"),
             "value",
