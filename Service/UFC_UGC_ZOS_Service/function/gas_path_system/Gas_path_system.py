@@ -34,6 +34,7 @@ from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Monitor_data_storage.DataStorage import store_data_with_result
 from public.function.promise.AsyPromise import AsyPromise
 from public.function.Modbus.response_match import matches_ufc_status_response
+from public.function.ufc_flow_control import confirmed_flow_setpoints
 from public.util.number_util import number_util
 from public.util.string_util import String_util
 from public.util.time_util import time_util
@@ -216,9 +217,10 @@ class UFC_gas_path_system_start_thread(MyQThread):
     @staticmethod
     def _flow_setpoint_config():
         ufc_config = (global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {}).get("UFC", {})
+        confirmed = confirmed_flow_setpoints(global_setting.get_setting("port", None))
         setpoints = []
         for channel, default in enumerate(UFC_FLOW_SETPOINT_DEFAULTS, start=1):
-            raw_value = ufc_config.get(f"flow_setpoint_channel_{channel}", default)
+            raw_value = confirmed.get(channel, ufc_config.get(f"flow_setpoint_channel_{channel}", default))
             try:
                 value = int(raw_value)
             except (TypeError, ValueError) as exc:
@@ -233,6 +235,7 @@ class UFC_gas_path_system_start_thread(MyQThread):
             raise ValueError(f"流量设定间隔无效: {raw_delay!r}") from exc
         if not math.isfinite(delay) or delay < 0:
             raise ValueError(f"流量设定间隔无效: {raw_delay!r}")
+        logger.info(f"UFC启动流量：本次已确认设定={confirmed}；九路实际下发值={setpoints}")
         return setpoints, delay
 
     @staticmethod

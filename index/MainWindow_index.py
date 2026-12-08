@@ -218,6 +218,7 @@ class read_queue_data_Thread(MyQThread):
     stop_backend_issue_signal = pyqtSignal(str)
     stop_progress_signal = pyqtSignal(str)
     cage_control_response_signal = pyqtSignal(object)
+    flow_control_response_signal = pyqtSignal(object)
 
     def __init__(self, name,window=None):
         super().__init__(name)
@@ -367,6 +368,8 @@ class read_queue_data_Thread(MyQThread):
                     case "cage_control_response":
                         if self.window:
                             self.cage_control_response_signal.emit(message.data if isinstance(message.data, dict) else {})
+                    case "flow_control_response":
+                        self.flow_control_response_signal.emit(message.data if isinstance(message.data, dict) else {})
                     case "mouse_cage_inner_module_running_state":
                         #鼠笼环境内部模块运行情况
                         if message.data and self.window:
@@ -1117,6 +1120,7 @@ class MainWindow_Index(ThemedWindow):
         read_queue_data_thread.cage_control_response_signal.connect(
             self._on_cage_control_response
         )
+        read_queue_data_thread.flow_control_response_signal.connect(self._on_flow_control_response)
         read_queue_data_thread.stop_backend_completed_signal.connect(
             self._on_stop_backend_complete
         )
@@ -1488,6 +1492,15 @@ class MainWindow_Index(ThemedWindow):
             self._active_calibration_channels.clear()
         if self.health_store is not None:
             self.health_store.set_experiment_state(self.workflow_run_state)
+        command_queue = global_setting.get_setting("send_message_queue", None)
+        if command_queue is not None:
+            try:
+                command_queue.put(ObjectQueueItem(
+                    origin="MainWindow_index", to="main_monitor_data", title="flow_control_state",
+                    data=self.workflow_run_state.value,
+                ))
+            except Exception as error:
+                logger.warning(f"流量控制生命周期同步未发送：{error}")
         self._refresh_global_workflow_status()
 
     def _mark_workflow_operation_failed(self, phase, error):
@@ -1803,6 +1816,17 @@ class MainWindow_Index(ThemedWindow):
         page = getattr(self, "experiment_control_page", None)
         if page is not None:
             page.on_cage_control_response(response)
+
+    def _on_flow_control_response(self, response) -> None:
+        page = getattr(self, "experiment_control_page", None)
+        if page is not None:
+            page.flow_control.on_response(response)
+        if isinstance(response, dict) and response.get("defaults"):
+            config = global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {}
+            config.setdefault("UFC", {}).update({
+                f"flow_setpoint_channel_{channel}": value for channel, value in response["defaults"].items()
+            })
+            global_setting.set_setting("UFC_UGC_ZOS_config", config)
 
     def _on_start_experiment_failed(self, reason: str) -> None:
         if self._gas_path_timeout_timer is not None:
@@ -3356,6 +3380,11 @@ class MainWindow_Index(ThemedWindow):
         port = global_setting.get_setting("port")
         if port is None or port == "":
             self._reject_experiment_start("未配置串口，请先在实验配置中选择串口。")
+            return
+        control_page = getattr(self, "experiment_control_page", None)
+        flow_control = getattr(control_page, "flow_control", None)
+        if flow_control is not None and flow_control.has_pending_operation:
+            self._reject_experiment_start("流量操作正在等待设备确认，请完成后再开始实验。")
             return
         setting = global_setting.get_setting("experiment_setting", None)
         if (global_setting.get_setting("confirmed_serial_setting", None) is not setting
