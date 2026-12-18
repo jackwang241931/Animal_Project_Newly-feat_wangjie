@@ -390,7 +390,7 @@ class read_queue_data_Thread(MyQThread):
                     case 'start_experiment_failed':
                         self.start_failed_signal.emit(str(message.data or "后台启动失败"))
                     case "stop_deep_camera_return" | "stop_infrared_camera_return" | "stop_deep_camera_complete" | "stop_infrared_camera_complete" | "stop_gap_system_return" | "stop_ufc_gap_system_return" | "stop_ugc_gap_system_return" | "stop_zos_gap_system_return" | "stop_monitor_data_return" | "stop_show_info_except_status_counts":
-                        if message.data and self.window:
+                        if self.window:
                             #  更新气路运行消息
                             # 将运行信息放入status栏中
                             stop_detail = message.data.get("detail", "") if isinstance(message.data, dict) else str(message.data)
@@ -410,7 +410,7 @@ class read_queue_data_Thread(MyQThread):
                                 if isinstance(message.data, dict):
                                     failed = not message.data.get("success", True)
                                 else:
-                                    failed = any(
+                                    failed = not message.data or any(
                                         word in stop_detail
                                         for word in ("错误", "失败", "超时", "未确认")
                                     )
@@ -886,6 +886,11 @@ class MainWindow_Index(ThemedWindow):
             return
 
         if self.workflow_run_state == ExperimentRunState.STOPPING:
+            if self._close_after_stop and not self.isEnabled():
+                # A close has already been requested. Keep the event loop and
+                # stop watchdog alive rather than stacking confirmation boxes.
+                event.ignore()
+                return
             reply = QMessageBox.question(
                 self,
                 "确认退出程序",
@@ -898,8 +903,14 @@ class MainWindow_Index(ThemedWindow):
                 return
             self._prepare_close_stop_display()
             self._close_after_stop = True
-            self.setEnabled(False)
             event.ignore()
+            # The nested message-box event loop can deliver the final stop
+            # signal while the confirmation is still open. Recheck it now.
+            if self.workflow_run_state in {ExperimentRunState.STOPPED, ExperimentRunState.STOP_FAILED}:
+                self._close_after_stop_if_requested()
+            else:
+                self.setEnabled(False)
+                self._maybe_finalize_stop()
             return
 
         # A title-bar close during an active experiment is a request to stop
@@ -4459,8 +4470,6 @@ class MainWindow_Index(ThemedWindow):
         self.stop_dialog_close_pending = True
         if self.stop_dialog is not None:
             self.stop_dialog.insert_data_signal.emit("后台停止回执已齐全，等待5秒完成收尾...")
-        if self._stop_timeout_timer is not None:
-            self._stop_timeout_timer.stop()
         QTimer.singleShot(5000, self._on_stop_backend_grace_elapsed)
 
     def _on_stop_backend_grace_elapsed(self):
@@ -4537,14 +4546,19 @@ class MainWindow_Index(ThemedWindow):
 
     def _on_stop_experiment_timeout(self):
         if self.workflow_run_state == ExperimentRunState.STOPPING:
-            warning = "停止回执等待超时，部分硬件/后台关闭状态未确认；继续归档已有数据。"
-            self._stop_backend_complete = True
+            if not self._stop_backend_complete:
+                warning = "停止回执等待超时，部分硬件/后台关闭状态未确认；继续归档已有数据。"
+                self._stop_backend_complete = True
+                self._stop_operation_failed = True
+                if warning not in self._stop_backend_issue_details:
+                    self._stop_backend_issue_details.append(warning)
+                self._append_workflow_runtime_log(warning, "停止")
+                logger.warning(warning)
             self._stop_backend_grace_complete = True
-            self._stop_operation_failed = True
-            if warning not in self._stop_backend_issue_details:
-                self._stop_backend_issue_details.append(warning)
-            self._append_workflow_runtime_log(warning, "停止")
-            logger.warning(warning)
+            if not self._stop_archive_ready:
+                self._stop_trajectory_finalization_failed = True
+                self._append_workflow_runtime_log("界面收尾等待超时，继续归档核心实验数据。", "停止")
+                self._stop_archive_ready = True
             self._maybe_start_stop_archive()
             self._maybe_finalize_stop()
 
@@ -4731,6 +4745,8 @@ class MainWindow_Index(ThemedWindow):
         if export_thread is not None:
             with native_call("gui_qthread", "stop_export_thread_delete_later"):
                 export_thread.deleteLater()
+        if self.workflow_run_state == ExperimentRunState.STOPPING and not self.stop_export_finished:
+            self._on_stop_export_finished(False, "归档线程已结束但未返回结果；原始实验目录保留。")
 
     def _show_pending_stop_export_success_message(self):
         export_path = self.pending_stop_export_success_path

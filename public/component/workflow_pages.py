@@ -81,6 +81,7 @@ from public.util.epoch_display import (
     OXYGEN_DIFFERENCE_TITLE,
     OXYGEN_DIFFERENCE_TOOLTIP,
     prepare_epoch_display,
+    visible_epoch_columns,
 )
 from public.util.consumption import load_consumption_baselines
 from public.util.experiment_module_selection import channel_module_enabled
@@ -2256,6 +2257,10 @@ class DataViewPage(_BaseWorkflowPage):
             self._restore_table_anchor(*pending)
 
     def _display_monitor_rows(self, headers, rows) -> None:
+        visible = visible_epoch_columns(headers)
+        positions = [headers.index(title) for title in visible]
+        rows = [tuple(row[index] if index < len(row) else None for index in positions) for row in rows]
+        headers = visible
         anchor = self._capture_table_anchor()
         self.table.setSortingEnabled(False)
         self.table.clearSelection()

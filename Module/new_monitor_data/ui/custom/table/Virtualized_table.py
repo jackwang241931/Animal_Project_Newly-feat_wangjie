@@ -24,6 +24,7 @@ from public.function.weight.running_wheel import (
     format_running_wheel_distance,
 )
 from public.function.weight.weight_series_formatter import format_weight_series
+from public.util.epoch_display import visible_epoch_columns
 
 
 # CO2 对外展示顺序只作用于监控界面，数据库中的原始列顺序不变。
@@ -74,8 +75,11 @@ def _format_co2_display_value(value):
 
 def prepare_co2_display_result(columns, titles, rows):
     """Prepare the CO2 columns for display without mutating the raw query result."""
-    current_columns = list(columns or [])
-    current_titles = list(titles or [])
+    source_columns = list(columns or [])
+    source_titles = list(titles or source_columns)
+    current_columns = visible_epoch_columns(source_columns)
+    source_title_by_key = dict(zip(source_columns, source_titles))
+    current_titles = [source_title_by_key.get(key, key) for key in current_columns]
     if not current_columns:
         return current_columns, current_titles, list(rows or [])
 

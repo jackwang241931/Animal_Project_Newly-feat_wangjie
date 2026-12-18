@@ -20,6 +20,25 @@ CUMULATIVE_DISPLAY_COLUMNS = (
     ("cumulative_drinking_amount", "饮水累积量(g)", "EM_weight_num"),
 )
 CUMULATIVE_DISPLAY_TITLES = {title for _key, title, _source in CUMULATIVE_DISPLAY_COLUMNS}
+EPOCH_PREPROCESS_HIDDEN_COLUMNS = {
+    "DWM_packet_time", "EM_packet_time", "intake_sample_interval_seconds",
+    "intake_points_order", "intake_started_at", "intake_filter_mode",
+    "processed_food_weight", "processed_water_weight", "processed_body_weight",
+}
+
+
+def visible_epoch_columns(columns):
+    """Keep protocol metadata out of the table and group the two weighing columns."""
+    from public.function.weight.weight_preprocessing import DISPLAY_COLUMNS
+    aliases = {title: key for key, title in DISPLAY_COLUMNS}
+    aliases["称重重量测量值(g)"] = "WM_weight_num"
+    columns = [key for key in columns if aliases.get(key, key) not in EPOCH_PREPROCESS_HIDDEN_COLUMNS]
+    raw = next((key for key in columns if aliases.get(key, key) == "WM_raw_weight_num"), None)
+    measured = next((key for key in columns if aliases.get(key, key) == "WM_weight_num"), None)
+    if raw is not None and measured is not None:
+        columns.remove(raw)
+        columns.insert(columns.index(measured) + 1, raw)
+    return columns
 
 
 def flow_display_value(value, source_title=""):
@@ -76,4 +95,5 @@ def prepare_epoch_display(columns, titles, rows, baselines=None, fallback_cage=N
                 cage = cage_number(row.get("mouse_cage_number"), fallback_cage)
                 baseline = baselines.get((cage, source))
                 row[key] = cumulative_amount(baseline[0] if baseline is not None else None, row.get(source))
+    columns = visible_epoch_columns(columns)
     return columns, [title_by_key.get(key, key) for key in columns], display_rows
