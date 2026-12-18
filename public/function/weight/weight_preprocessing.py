@@ -5,10 +5,11 @@ from __future__ import annotations
 import configparser
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from statistics import median
+from .intake_processing import IntakePacketDecoder, StableIntakeFilter, load_intake_filter_mode, load_intake_protocol, sample_values
 
 
 CONFIG_TABLE = "Weight_preprocess_config_meta"
@@ -22,9 +23,18 @@ STATUS_TEXT = {
     "body_shift": "体重突变/疑似附加载荷，待复核", "out_of_range": "超出有效体重范围",
     "tare": "已确认并记录基准", "auto_tare": "已自动建立基准",
     "auto_tare_correction": "已自动修正去皮基准", "stale": "当前轮次无有效读数",
+    "zero_fault": "零值突降，待复核",
 }
 DISPLAY_COLUMNS = (
     ("WM_raw_weight_num", "称重原始重量(g)"),
+    ("DWM_packet_time", "食物采样包时间"),
+    ("EM_packet_time", "饮水采样包时间"),
+    ("intake_sample_interval_seconds", "饮食饮水采样间隔(s)"),
+    ("intake_points_order", "饮食饮水采样点顺序"),
+    ("intake_started_at", "饮食饮水实验开始时间"),
+    ("intake_filter_mode", "饮食饮水处理模式"),
+    ("processed_food_weight", "饮食滤波稳定值(g)"),
+    ("processed_water_weight", "饮水滤波稳定值(g)"),
     ("processed_body_weight", "有效体重(g)"),
     ("food_preprocess_status", "进食处理状态"),
     ("water_preprocess_status", "饮水处理状态"),
@@ -34,11 +44,17 @@ DISPLAY_COLUMNS = (
 
 @dataclass(frozen=True)
 class WeightPreprocessConfig:
+    intake_filter_mode: str = "stable"
     enabled: bool = True
     stable_points: int = 5
     stable_seconds: float = 2.0
-    food_stability_g: float = 0.05
-    water_stability_g: float = 0.05
+    food_stability_g: float = 0.02
+    water_stability_g: float = 0.02
+    food_threshold_g: float = 0.03
+    water_threshold_g: float = 0.03
+    food_maximum_step_g: float = 1.5
+    intake_sample_interval_seconds: float = 1.0
+    intake_points_order: str = "oldest_first"
     body_stability_g: float = 0.20
     consumption_deadband_g: float = 0.05
     increase_tolerance_g: float = 0.10
@@ -59,8 +75,12 @@ def load_weight_preprocess_config(path=None):
     defaults = WeightPreprocessConfig()
     values = {}
     for name, default in asdict(defaults).items():
-        getter = parser.getboolean if isinstance(default, bool) else parser.getint if isinstance(default, int) else parser.getfloat
+        getter = parser.getboolean if isinstance(default, bool) else parser.getint if isinstance(default, int) else parser.get if isinstance(default, str) else parser.getfloat
         values[name] = getter(section, name, fallback=default)
+    protocol = load_intake_protocol(path)
+    values.update(intake_sample_interval_seconds=protocol["sample_interval_seconds"],
+                  intake_points_order=protocol["points_order"],
+                  intake_filter_mode=load_intake_filter_mode(path))
     result = WeightPreprocessConfig(**values)
     if result.stable_points < 3 or result.stable_seconds < 0:
         raise ValueError("称重预处理至少需要3个稳定点，稳定时长不能为负")
@@ -121,7 +141,11 @@ def _schema(connection, config):
 
 def stored_config(connection):
     row = connection.execute(f'SELECT config_json FROM {CONFIG_TABLE} WHERE id=1').fetchone()
-    return WeightPreprocessConfig(**json.loads(row[0]))
+    values = json.loads(row[0])
+    # Pre-upgrade experiments used the original real-time processor. Preserve
+    # that snapshot rather than mixing algorithms within an existing run.
+    values.setdefault("intake_filter_mode", "stable" if "food_threshold_g" in values else "legacy")
+    return WeightPreprocessConfig(**values)
 
 
 def _state(connection, cage, module):
@@ -163,7 +187,7 @@ def _automatic_tare(state, module, candidate, sample_ts, reason):
             "_tare_reason": reason}
 
 
-def filter_sample(state, module, raw, sample_ts, config):
+def _legacy_filter_sample(state, module, raw, sample_ts, config):
     """Establish each module's zero automatically, then filter causally."""
     raw = number(raw)
     previous_ts = state["last_ts"]
@@ -242,6 +266,87 @@ def filter_sample(state, module, raw, sample_ts, config):
     return result
 
 
+def filter_sample(state, module, raw, sample_ts, config):
+    """Establish each module's zero automatically, then filter causally."""
+    if module in {"DWM", "EM"} and config.intake_filter_mode == "legacy":
+        # Restore the original live thresholds, not the newly tuned 0.02g band.
+        return _legacy_filter_sample(state, module, raw, sample_ts,
+                                     replace(config, food_stability_g=0.05, water_stability_g=0.05))
+    raw = number(raw)
+    if module in {"DWM", "EM"}:
+        intake_state = state.setdefault("intake_filter", {
+            "baseline": state["baseline"], "total": state["total"], "window": [],
+        })
+        food = module == "DWM"
+        processor = StableIntakeFilter(
+            threshold=config.food_threshold_g if food else config.water_threshold_g,
+            tolerance=config.food_stability_g if food else config.water_stability_g,
+            points=config.stable_points, gap_seconds=config.maximum_sample_gap_seconds,
+            maximum_drop=config.food_maximum_step_g if food else config.maximum_consumption_step_g,
+            state=intake_state,
+            sample_interval=config.intake_sample_interval_seconds if state.get("intake_is_series") else None,
+        )
+        result = processor.push(sample_ts, raw, sample_ts)
+        state.update(last_ts=sample_ts, baseline=intake_state["baseline"], total=intake_state["total"],
+                     last_weight=result["filtered_weight"])
+        if result["status"] == "auto_tare":
+            state["tare_ts"] = sample_ts
+            result["_tare_reason"] = "automatic_stable_initial"
+        return dict(result, raw_weight=raw)
+    previous_ts = state["last_ts"]
+    state["last_ts"] = sample_ts
+    result = {"raw_weight": raw, "filtered_weight": None, "net_weight": None,
+              "cumulative_amount": None, "baseline_weight": state["baseline"], "status": "unstable"}
+    if raw is None:
+        state["window"] = []
+        result["status"] = "missing"
+        return result
+    if state["tare_ts"] is not None and sample_ts <= state["tare_ts"]:
+        result["status"] = "before_tare"
+        return result
+    if previous_ts is not None and sample_ts - previous_ts > config.maximum_sample_gap_seconds:
+        state["window"] = []
+    # Keep both the minimum point count and the configured duration. A fixed
+    # five-point window at 0.2 s/sample would never reach a 2 s stable duration.
+    window = state["window"] + [[sample_ts, raw]]
+    drop = 0
+    while len(window) - drop > config.stable_points and window[drop + 1][0] <= sample_ts - config.stable_seconds:
+        drop += 1
+    state["window"] = window[drop:]
+    candidate = stable_candidate(state, module, config)
+    if state["baseline"] is None:
+        if candidate is not None:
+            result.update(_automatic_tare(state, module, candidate, sample_ts, "automatic_stable_initial"))
+            return result
+        result["status"] = "waiting_tare"
+        return result
+    if candidate is None:
+        return result
+    baseline = state["baseline"]
+    net = candidate - baseline
+    if net < -config.body_empty_tolerance_g:
+        # A stable reading below the initial platform baseline means that
+        # baseline included an extra load. Lower it, never raise it merely
+        # because a mouse/possible bedding is now resting on the platform.
+        result.update(_automatic_tare(state, module, candidate, sample_ts, "automatic_lower_empty"))
+        return result
+    if abs(net) <= config.body_empty_tolerance_g:
+        state["blocked"] = None
+        result.update(filtered_weight=0.0, net_weight=0.0, status="empty")
+    elif state["blocked"]:
+        result["status"] = state["blocked"]
+    elif abs(net) < config.minimum_body_weight_g:
+        state["blocked"] = result["status"] = "residual_load"
+    elif not config.minimum_body_weight_g <= net <= config.maximum_body_weight_g:
+        result["status"] = "out_of_range"
+    elif state["last_body"] is not None and abs(net - state["last_body"]) >= config.body_jump_g:
+        state["blocked"] = result["status"] = "body_shift"
+    else:
+        state["last_body"] = net
+        result.update(filtered_weight=round(net, 6), net_weight=round(net, 6), status="ready")
+    return result
+
+
 def _insert_sample(connection, cage, module, key, ts, result):
     fields = ("raw_weight", "filtered_weight", "net_weight", "cumulative_amount", "baseline_weight", "status")
     connection.execute(f'INSERT OR IGNORE INTO {SAMPLE_TABLE} VALUES (?,?,?,?,?,?,?,?,?,?)',
@@ -278,12 +383,25 @@ def process_weight_message(connection, data, config=None):
         ts = timestamp(data.get("time"))
         if ts is None:
             return
-        samples = [(ts, f"read:{ts}", value)]
+        if module in {"DWM", "EM"}:
+            _schema(connection, config)
+            config = stored_config(connection)
+            state = _state(connection, cage, module)
+            state["intake_is_series"] = len(sample_values(value)) > 1
+            decoder = IntakePacketDecoder(config.intake_sample_interval_seconds, config.intake_points_order,
+                                          state.setdefault("packet_clock", {}),
+                                          start_time=timestamp(data.get("intake_experiment_started_at")))
+            samples = [(sampled, f"read:{sampled:.6f}", value)
+                       for _, sampled, value, status in decoder.push(ts, value)
+                       if status in {"有效", "缺失"}]
+        else:
+            samples = [(ts, f"read:{ts}", value)]
     if not 1 <= cage <= 8:
         return
     _schema(connection, config)
     config = stored_config(connection)
-    state = _state(connection, cage, module)
+    if module not in {"DWM", "EM"}:
+        state = _state(connection, cage, module)
     for ts, key, value in samples:
         if state["last_ts"] is not None and ts <= state["last_ts"] + 1e-6:
             continue
@@ -304,18 +422,38 @@ def project_weight_rows(connection, rows, table_name=None, fallback_cage=None):
     from public.function.weight.weight_series_formatter import format_weight_series_for_storage
     config = stored_config(connection)
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    raw_time_types = {}
+    clocks = {}
     for row in rows:
         cage = int(row.get("mouse_cage_number") or fallback_cage or 0)
         end = timestamp(row.get("epoch_end_time")) or timestamp(row.get("time"))
         start = timestamp(row.get("epoch_start_time"))
         row["_weight_preprocessed"] = True
+        row["intake_sample_interval_seconds"] = config.intake_sample_interval_seconds
+        row["intake_points_order"] = config.intake_points_order
+        row["intake_filter_mode"] = "原处理逻辑" if config.intake_filter_mode == "legacy" else "新滤波"
+        if cage not in clocks:
+            saved_clock = connection.execute(f'SELECT state_json FROM {STATE_TABLE} WHERE cage=? AND module IN (\'DWM\',\'EM\') LIMIT 1', (cage,)).fetchone()
+            clocks[cage] = json.loads(saved_clock[0]).get("packet_clock", {}).get("start_time") if saved_clock else None
+        row["intake_started_at"] = clocks[cage]
         for module, key, status_key in (("DWM", "cumulative_food_amount", "food_preprocess_status"),
                                         ("EM", "cumulative_drinking_amount", "water_preprocess_status")):
+            raw_table = f"{module}_monitor_data_cage_{cage}"
+            if end is not None and raw_table in tables:
+                if raw_table not in raw_time_types:
+                    sample_type = connection.execute(f'SELECT typeof(time) FROM "{raw_table}" WHERE time IS NOT NULL LIMIT 1').fetchone()
+                    raw_time_types[raw_table] = sample_type and sample_type[0] in {"integer", "real"}
+                bound = end if raw_time_types[raw_table] else datetime.fromtimestamp(end).isoformat(sep=" ", timespec="microseconds")
+                packet = connection.execute(
+                    f'SELECT time FROM "{raw_table}" WHERE time<=? ORDER BY time DESC,id DESC LIMIT 1',
+                    (bound,)).fetchone()
+                row[f"{module}_packet_time"] = packet[0] if packet else None
             sample = None if end is None else connection.execute(
-                f'SELECT cumulative_amount,status FROM {SAMPLE_TABLE} WHERE cage=? AND module=? AND sample_ts>=? AND sample_ts<=? ORDER BY sample_ts DESC LIMIT 1',
+                f'SELECT cumulative_amount,status,filtered_weight FROM {SAMPLE_TABLE} WHERE cage=? AND module=? AND sample_ts>=? AND sample_ts<=? ORDER BY sample_ts DESC LIMIT 1',
                 (cage, module, start if start is not None else end - config.maximum_sample_gap_seconds, end + 1e-6)).fetchone()
             row[key] = sample[0] if sample else None
             row[status_key] = STATUS_TEXT.get(sample[1], sample[1]) if sample else STATUS_TEXT["stale"]
+            row["processed_food_weight" if module == "DWM" else "processed_water_weight"] = sample[2] if sample else None
         raw = row.get("WM_weight_num")
         row["WM_raw_weight_num"] = raw
         window_start, window_end = row.get("_weight_start_time"), row.get("_weight_end_time")

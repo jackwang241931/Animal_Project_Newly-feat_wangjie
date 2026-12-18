@@ -1039,44 +1039,24 @@ class Modbus_Response_DWM(Modbus_Response_Parents):
            """
 
     def parser_function_code_4(self):
-        function_desc = """
-                   读传感器测量值
-                   参数长度：5
-                                                        """
-        pack_struct = "B " * 5
-        self.parser_response_pack(pack_struct, struct_type="B", is_pack_return_bytes_nums=True)
-        logger.info(
-            f"响应报文-{self.type.value['name']}-{self.type.value['description']}-开始解析报文：{self.response_hex}|{self.response_struct}")
-        return_datas = []
-        port_types = ['重量测量值(g)']
-        j = 0
-        for i in range(len(self.response_struct['data'])):
-            match i:
-                case 3:
-                    return_datas.append({
-                        "desc": port_types[j],
-                        'value': self.parse_signed_32bit_value(
-                            num_list=[
-                                self.response_struct['data'][i - 3],
-                                self.response_struct['data'][i - 2],
-                                self.response_struct['data'][i - 1],
-                                self.response_struct['data'][i],
-                            ],
-                            scale=100
-                        )
-                    }
-                    )
-                    j += 1
-
-                case _:
-                    pass
-        return_data_str = ""
-        for return_data in return_datas:
-            return_data_str += f"{return_data['desc']}:{return_data['value']} | "
-        parser_message = f"{time_util.get_format_from_time(time.time())}-{self.response_hex}-响应报文解析-鼠笼{self.mouse_cage_number}-{self.type.value['name']}-{self.type.value['description']}-{function_desc}-{return_data_str}"
-        logger.info(parser_message)
-        return return_datas, parser_message
-        pass
+        """Accept legacy single readings and the new 30-point weight buffer."""
+        try:
+            self.parser_variable_byte_response()
+            data = self.response_struct['data']
+            count = self.response_struct['return_bytes_nums']
+            if count == 0x78:
+                value = [self.parse_signed_32bit_value(data[i:i + 4], scale=100)
+                         for i in range(0, count, 4)]
+            elif count in {0x04, 0x05}:
+                value = self.parse_signed_32bit_value(data[:4], scale=100)
+            else:
+                raise ValueError(f"重量响应长度不支持：{count}；需要4/5字节单值或120字节30点")
+            detail = str(value)
+        except (ValueError, TypeError, struct.error) as error:
+            value, detail = None, f"解析失败：{error}"
+        message = f"{self.type.value['name']} 重量测量值(g)：{detail}"
+        logger.info(message)
+        return [{"desc": "重量测量值(g)", "value": value}], message
 
     def parser_function_code_5(self):
         function_desc = """
@@ -1312,48 +1292,24 @@ class Modbus_Response_EM(Modbus_Response_Parents):
         """
 
     def parser_function_code_4(self):
-        function_desc = """
-           读传感器测量值
-           参数长度：5
-                                                """
-        pack_struct = "B " * 5
-        self.parser_response_pack(pack_struct, struct_type="B", is_pack_return_bytes_nums=True)
-        logger.info(
-            f"响应报文-{self.type.value['name']}-{self.type.value['description']}-开始解析报文：{self.response_hex}|{self.response_struct}")
-        return_datas = []
-        port_types = ['重量测量值(g)']
-        j = 0
-        for i in range(len(self.response_struct['data'])):
-            match i:
-                case 3:
-                    return_datas.append({
-                        "desc": port_types[j],
-                        'value': self.parse_signed_32bit_value(
-                            num_list=[
-                                self.response_struct['data'][i - 3],
-                                self.response_struct['data'][i - 2],
-                                self.response_struct['data'][i - 1],
-                                self.response_struct['data'][i],
-                            ],
-                            scale=100
-                        )
-                    }
-                    )
-                    j += 1
-
-                case _:
-                    pass
-        return_data_str = ""
-        for return_data in return_datas:
-            return_data_str += f"{return_data['desc']}:{return_data['value']} | "
-        parser_message = f"{time_util.get_format_from_time(time.time())}-{self.response_hex}-响应报文解析-鼠笼{self.mouse_cage_number}-{self.type.value['name']}-{self.type.value['description']}-{function_desc}-{return_data_str}"
-        logger.info(parser_message)
-        return return_datas, parser_message
-        pass
-
-    """
-        13 05 X
-            """
+        """Accept legacy single readings and the new 30-point weight buffer."""
+        try:
+            self.parser_variable_byte_response()
+            data = self.response_struct['data']
+            count = self.response_struct['return_bytes_nums']
+            if count == 0x78:
+                value = [self.parse_signed_32bit_value(data[i:i + 4], scale=100)
+                         for i in range(0, count, 4)]
+            elif count in {0x04, 0x05}:
+                value = self.parse_signed_32bit_value(data[:4], scale=100)
+            else:
+                raise ValueError(f"重量响应长度不支持：{count}；需要4/5字节单值或120字节30点")
+            detail = str(value)
+        except (ValueError, TypeError, struct.error) as error:
+            value, detail = None, f"解析失败：{error}"
+        message = f"{self.type.value['name']} 重量测量值(g)：{detail}"
+        logger.info(message)
+        return [{"desc": "重量测量值(g)", "value": value}], message
 
     def parser_function_code_5(self):
         function_desc = """

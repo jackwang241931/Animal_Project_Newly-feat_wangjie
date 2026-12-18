@@ -15,6 +15,7 @@ from public.function.DataCaculation import Data_Caculation
 from public.function.DataCaculation.Data_Caculation import DataCaculation
 from public.function.Modbus.Modbus_Type import Modbus_Slave_Type, Modbus_Slave_Ids, Others_Tables
 from public.function.weight.weight_series_formatter import format_weight_series_for_storage
+from public.function.weight.intake_processing import storage_value
 # 监控数据操作类
 from public.util.time_util import time_util
 from public.util.project_paths import resolve_project_path
@@ -518,19 +519,25 @@ class Monitor_Datas_Handle():
             self._ensure_column_and_meta(
                 table_name=table_name,
                 column_name="DWM_weight_num",
-                column_struct=" REAL ",
+                column_struct=" TEXT ",
                 description="食物重量测量值(g)"
             )
             self._ensure_column_and_meta(
                 table_name=table_name,
                 column_name="EM_weight_num",
-                column_struct=" REAL ",
+                column_struct=" TEXT ",
                 description="饮水重量测量值(g)"
             )
 
     def _migrate_weight_series_tables(self, gids, reference_cage_number):
         """更新称重字段元信息，使单值和30点文本都可存储。"""
         for cage_number in list(gids):
+            for module in ("DWM", "EM"):
+                table_name = f"{module}_monitor_data_cage_{cage_number}"
+                self._ensure_column_and_meta(table_name,
+                                             "weight_num", " TEXT ", "重量测量值(g)")
+                if self.sqlite_manager.is_exist_table(table_name):
+                    self.sqlite_manager.ensure_time_index(table_name)
             self._ensure_column_and_meta(
                 table_name=f"WM_monitor_data_cage_{cage_number}",
                 column_name="weight_num",
@@ -925,6 +932,8 @@ class Monitor_Datas_Handle():
                     data_item['value'] = format_weight_series_for_storage(
                         data_item.get('value')
                     )
+                elif data.get('module_name') in {'DWM', 'EM'} and data_item.get('desc') == '重量测量值(g)':
+                    data_item['value'] = storage_value(data_item.get('value'))
             # 公共传感器：
             if data['mouse_cage_number'] == -1:
                 # 获取该表名称

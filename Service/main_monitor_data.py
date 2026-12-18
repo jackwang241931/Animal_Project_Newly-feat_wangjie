@@ -52,6 +52,7 @@ from public.function.promise.AsyPromise import AsyPromise
 from public.system_health import HealthPolicy, HealthReporter
 from public.system_health.faults import MODULE_LABELS, assess_sensor_status
 from public.function.weight.weight_series_formatter import format_weight_series_for_storage
+from public.function.weight.intake_processing import load_intake_protocol
 from public.function.weight.weight_preprocessing import process_weight_message, load_weight_preprocess_config
 from public.function.weight.weight_window_assembler import (
     WEIGHT_POINTS_NEWEST_FIRST,
@@ -892,6 +893,14 @@ def _configure_weight_read_message(message, cage_number, read_30_points):
         message["expected_response_byte_count"] = WEIGHT_SINGLE_RESPONSE_BYTES
 
 
+def _configure_intake_read_message(message, cage_number, module):
+    protocol = load_intake_protocol()
+    message.update(mouse_cage_number=cage_number, module_name=module,
+                   intake_read_30_points=protocol["read_30_points"])
+    message["data"] = list(WEIGHT_30_POINT_DATA if protocol["read_30_points"] else WEIGHT_SINGLE_DATA)
+    message["expected_response_byte_count"] = WEIGHT_30_POINT_RESPONSE_BYTES if protocol["read_30_points"] else None
+
+
 def _get_response_byte_count(response):
     if not isinstance(response, (bytes, bytearray)) or len(response) < 3:
         return None
@@ -1344,6 +1353,8 @@ def _apply_epoch_carry_forward(payload):
 
         if column_name == "WM_weight_num" and _weight_read_30_points_enabled():
             # 30点模式用真实时间窗和None表达缺失，不能复制上一整包数据。
+            continue
+        if column_name in {"DWM_weight_num", "EM_weight_num"} and load_intake_protocol()["read_30_points"]:
             continue
 
         cache_key = (int(cage_number), column_name)
@@ -2102,7 +2113,7 @@ class Send_thread(MyQThread):
         return bool(send_state)
 
     def _send_sensor_read_with_retry(self, send_message):
-        is_weight = _is_weight_read_message(send_message)
+        is_weight = _is_weight_read_message(send_message) or bool(send_message.get("intake_read_30_points"))
         expected_byte_count = send_message.get("expected_response_byte_count")
         result = (None, None, False, None)
         for attempt in range(1, COLLECTION_SENSOR_MAX_ATTEMPTS + 1):
@@ -2375,6 +2386,8 @@ class Send_thread(MyQThread):
                                                                                              send_message['slave_id'],
                                                                                              function_code=
                                                                                              send_message['function_code'], )
+                                    if send_message.get("module_name") in {"DWM", "EM"}:
+                                        return_data["intake_experiment_started_at"] = global_setting.get_setting("start_experiment_time")
                                     health_metrics = _health_metrics_from_message(
                                         send_message,
                                         response_seconds=round(end_time - start_time, 4),
@@ -2617,6 +2630,8 @@ class Add_message_thread(MyQThread):
                                     mouse_cage,
                                     self.weight_read_30_points,
                                 )
+                            elif data_type in {Modbus_Slave_Send_Messages_Senior_Data.DWM, Modbus_Slave_Send_Messages_Senior_Data.EM}:
+                                _configure_intake_read_message(message_temp, mouse_cage, data_type.value['type'].value['name'])
                             message_temp['slave_id'] =copy.copy(format(int(message_temp['slave_id'], 16)+16*mouse_cage, '02X'))
                             send_messages.append({'message': message_temp})
                         else:

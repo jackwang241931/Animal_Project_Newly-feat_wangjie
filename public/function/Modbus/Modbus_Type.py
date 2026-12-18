@@ -118,8 +118,8 @@ class Others_Tables(Enum):
                 ("ENM_noise_num", "噪声测量值(dB)", " REAL "),
                 ("ENM_barometer_num", "大气压测量值(KPa)", " REAL "),
                 ("ENM_running_wheel_num", "当前计量周期内跑轮圈数测量值", " REAL "),
-                ("DWM_weight_num", "食物重量测量值(g)", " REAL "),
-                ("EM_weight_num", "饮水重量测量值(g)", " REAL "),
+                ("DWM_weight_num", "食物重量测量值(g)", " TEXT "),
+                ("EM_weight_num", "饮水重量测量值(g)", " TEXT "),
                 ("WM_weight_num", "称重重量测量值(g)", " TEXT "),
                 ("epoch_start_time", "轮次开始时间", " TIMESTAMP "),
                 ("epoch_end_time", "轮次结束时间", " TIMESTAMP "),
@@ -487,7 +487,7 @@ class Modbus_Slave_Tables(Enum):
             'function_code': 4,
             'column': [
                 ("id", "序号", " INTEGER PRIMARY KEY AUTOINCREMENT "),
-                ("weight_num", "重量测量值(g)", " REAL "),
+                ("weight_num", "重量测量值(g)", " TEXT "),
                 ("remarks", "备注", " TEXT "),
                 ("time", "获取时间", " TIMESTAMP ")
             ]

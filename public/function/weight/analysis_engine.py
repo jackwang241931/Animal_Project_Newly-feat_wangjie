@@ -15,13 +15,14 @@ import sqlite3
 import tempfile
 from collections import deque
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
 from uuid import uuid4
+from .intake_processing import IntakePacketDecoder, StableIntakeFilter, LegacyIntakeProcessor, load_intake_filter_mode, storage_value, sample_values
 
-VERSION = "weighing-analysis-2"
+VERSION = "weighing-analysis-4"
 KINDS = ("weight", "food", "water")
 LABELS = {"weight": "称重", "food": "饮食", "water": "饮水"}
 
@@ -74,11 +75,16 @@ def sample_std(values):
 
 @dataclass(frozen=True)
 class AnalysisConfig:
+    intake_filter_mode: str = field(default_factory=lambda: load_intake_filter_mode())
+    legacy_stable_count: int = 3
     glitch_zero_thresh: float = 0.05
     food_threshold: float = 0.03
     water_threshold: float = 0.03
-    stable_count: int = 3
+    stable_count: int = 5
     spill_g: float = 1.5
+    water_spill_g: float = 2.0
+    food_stability_g: float = 0.02
+    water_stability_g: float = 0.02
     min_weight: float = 14.0
     max_weight: float = 45.0
     window_seconds: int = 10
@@ -94,7 +100,7 @@ class AnalysisConfig:
 
     def validate(self):
         if not all(
-            math.isfinite(float(v)) for k, v in asdict(self).items() if k != "timing"
+            math.isfinite(float(v)) for k, v in asdict(self).items() if k not in {"timing", "intake_filter_mode"}
         ):
             raise ValueError("参数必须是有限数值")
         if (
@@ -103,6 +109,9 @@ class AnalysisConfig:
                 self.water_threshold,
                 self.glitch_zero_thresh,
                 self.spill_g,
+                self.water_spill_g,
+                self.food_stability_g,
+                self.water_stability_g,
                 self.max_std,
                 self.plateau_std,
                 self.max_base_jump,
@@ -112,7 +121,7 @@ class AnalysisConfig:
             <= 0
         ):
             raise ValueError("阈值和时间间隔必须大于零")
-        if not 0 < self.min_weight < self.max_weight or self.stable_count < 2:
+        if not 0 < self.min_weight < self.max_weight or self.stable_count < 3:
             raise ValueError("体重范围或稳定次数无效")
         if self.window_seconds < 5 or self.max_block_seconds < self.window_seconds:
             raise ValueError("体重窗口至少5秒，分块时长不得小于窗口")
@@ -120,6 +129,8 @@ class AnalysisConfig:
             raise ValueError("白天开始时间必须早于夜间开始时间")
         if self.timing not in {"packet_end", "previous_start"}:
             raise ValueError("未知时间对齐方式")
+        if self.intake_filter_mode not in {"stable", "legacy"} or self.legacy_stable_count < 2:
+            raise ValueError("饮食饮水模式必须为stable或legacy，原逻辑稳定次数至少2次")
 
 
 class PacketUnpacker:
@@ -217,78 +228,38 @@ class PacketUnpacker:
 
 
 class IntakeProcessor:
-    """Anchored baseline: stable positive loads never raise the food/water floor."""
+    """Keep 30-point decoding while selecting the new or original analysis rules."""
 
-    def __init__(self, threshold, config, emit):
-        self.threshold, self.config, self.emit = threshold, config, emit
-        self.floor = self.last = self.last_t = None
-        self.stable = 0
-        self.active = self.candidate = None
-        self.total = 0.0
+    def __init__(self, threshold, config, emit, kind="food"):
+        self.kind = kind
+        self.filter_mode = config.intake_filter_mode
+        if self.filter_mode == "legacy":
+            self.processor = LegacyIntakeProcessor(threshold, replace(config, stable_count=config.legacy_stable_count), emit)
+            if kind == "food":
+                self.processor.limit = config.spill_g
+            return
+        self.processor = StableIntakeFilter(
+            threshold, config.food_stability_g if kind == "food" else config.water_stability_g,
+            config.stable_count, config.gap_seconds,
+            config.spill_g if kind == "food" else config.water_spill_g,
+            emit=lambda event: emit((*event[:-1],
+                ("疑似洒料，待复核" if kind == "food" else "疑似洒水/漏水，待复核")
+                if event[-1] == "大幅减重，待复核" else event[-1])),
+        )
 
     def push(self, t, value, confirmed):
-        if self.last_t is not None and t - self.last_t > self.config.gap_seconds:
-            if self.active is not None:
-                self._event(t, confirmed, value, "断连截断", 0.0)
-            self.floor = self.last = self.active = self.candidate = None
-            self.stable = 0
-        stable = (
-            self.last is not None and abs(value - self.last) <= self.threshold + 1e-9
-        )
-        self.last, self.last_t = value, t
-        if self.floor is None:
-            self.stable = self.stable + 1 if stable else 0
-            if self.stable >= self.config.stable_count:
-                self.floor = value
-            return
-        if self.active is None:
-            if stable and abs(value - self.floor) < self.threshold - 1e-9:
-                return
-            self.active, self.candidate, self.stable = t, None, 0
-            return
-        if not stable:
-            self.stable, self.candidate = 0, None
-            return
-        if self.candidate is None:
-            self.candidate = (t, value)
-        self.stable += 1
-        if self.stable < self.config.stable_count:
-            return
-        end, y = self.candidate
-        amount = self.floor - y
-        status = (
-            "有效"
-            if amount >= self.threshold - 1e-9
-            else "轻微触碰"
-            if amount > 0
-            else "增重忽略"
-        )
-        # Food spill exclusion is passed by the caller as a kind-specific limit.
-        limit = getattr(self, "limit", math.inf)
-        if amount > limit:
-            status = "疑似洒料，待复核"
-        if status == "有效":
-            self.total += amount
-        self._event(end, confirmed, y, status, amount)
-        if amount >= self.threshold - 1e-9:
-            self.floor = y
-        self.active = self.candidate = None
-        self.stable = 0
-
-    def _event(self, end, confirmed, y, status, amount):
-        self.emit(
-            (
-                self.active,
-                end,
-                confirmed,
-                max(0.0, end - self.active),
-                self.floor,
-                y,
-                max(0.0, amount),
-                self.total,
-                status,
-            )
-        )
+        if self.filter_mode == "legacy":
+            if value is not None:
+                self.processor.push(t, value, confirmed)
+            floor = self.processor.floor
+            return {
+                "filtered_weight": floor if self.processor.active is None else None,
+                "baseline_weight": floor,
+                "net_weight": value - floor if value is not None and floor is not None else None,
+                "cumulative_amount": self.processor.total,
+                "status": "missing" if value is None else "waiting_tare" if floor is None else "unstable" if self.processor.active is not None else "ready",
+            }
+        return self.processor.push(t, value, confirmed)
 
 
 class BodyProcessor:
@@ -471,6 +442,13 @@ def mapped(headers, values, sheet=""):
             or k in {"进食累积量(g)", "饮水累积量(g)", "进食处理状态", "饮水处理状态", "体重处理状态"}
         )
     }
+    out["comparison"]["_intake"] = {
+        "food_time": stamp(d.get("DWM_packet_time", d.get("食物采样包时间"))),
+        "water_time": stamp(d.get("EM_packet_time", d.get("饮水采样包时间"))),
+        "interval": number(d.get("intake_sample_interval_seconds", d.get("饮食饮水采样间隔(s)"))) or 1.0,
+        "order": d.get("intake_points_order", d.get("饮食饮水采样点顺序")) or "oldest_first",
+        "start_time": stamp(d.get("intake_started_at", d.get("饮食饮水实验开始时间"))),
+    }
     # Use the measuring series only when the original series column is absent.
     out["raw_source"] = "原始称重序列"
     if not any(a in d for a in ALIASES["body"]):
@@ -548,6 +526,20 @@ def _database_rows_from_connection(db, cancel, channels=None):
         t for t in tables if re.fullmatch(r"Epoch_data_cage_[1-8]", t)
         and (not channels or channel(t) in channels)
     ]
+    protocol = {"interval": 1.0, "order": "oldest_first"}
+    if "Weight_preprocess_config_meta" in tables:
+        saved = db.execute("SELECT config_json FROM Weight_preprocess_config_meta WHERE id=1").fetchone()
+        if saved:
+            config = json.loads(saved[0])
+            protocol.update(interval=config.get("intake_sample_interval_seconds", 1.0),
+                            order=config.get("intake_points_order", "oldest_first"))
+    raw_sources = {}
+    for table in tables:
+        match = re.fullmatch(r"(DWM|EM)_monitor_data_cage_([1-8])", table)
+        if not match or channels and int(match[2]) not in channels:
+            continue
+        if db.execute(f"SELECT 1 FROM {_quote(table)} WHERE weight_num IS NOT NULL LIMIT 1").fetchone():
+            raw_sources[(int(match[2]), "food" if match[1] == "DWM" else "water")] = table
     for table in selected:
         headers = [row[1] for row in db.execute(f'PRAGMA table_info({_quote(table)})')]
         channel_column = next((name for name in ALIASES["ch"] if name in headers), None)
@@ -564,9 +556,39 @@ def _database_rows_from_connection(db, cancel, channels=None):
                     raise InterruptedError()
                 p = mapped(headers, row, table)
                 if 1 <= p["ch"] <= 8 and stamp(p["t"]) is not None:
+                    p["comparison"]["_intake"].update(protocol)
+                    for kind in ("food", "water"):
+                        if (p["ch"], kind) in raw_sources:
+                            p[kind] = None
                     yield p
         finally:
             cur.close()
+    # Sensor packet times precede Epoch aggregation. Read each raw stream once,
+    # so shared Epoch/all-cage rows cannot double count a rolling buffer.
+    for (cage, kind), table in sorted(raw_sources.items()):
+        source_protocol = dict(protocol)
+        if "Weight_preprocess_state_meta" in tables:
+            saved = db.execute("SELECT state_json FROM Weight_preprocess_state_meta WHERE cage=? AND module=?",
+                               (cage, "DWM" if kind == "food" else "EM")).fetchone()
+            if saved:
+                source_protocol["start_time"] = json.loads(saved[0]).get("packet_clock", {}).get("start_time")
+        cursor = db.execute(f"SELECT * FROM {_quote(table)} ORDER BY time,rowid")
+        headers = [column[0] for column in cursor.description]
+        target = "DWM_weight_num" if kind == "food" else "EM_weight_num"
+        headers = [target if name == "weight_num" else name for name in headers]
+        try:
+            for row in cursor:
+                if cancel():
+                    raise InterruptedError()
+                packet = mapped(headers, row, table)
+                packet["ch"] = cage
+                if stamp(packet["t"]) is None:
+                    continue
+                packet["seq"] = f"{kind}:{packet['seq']}"
+                packet["comparison"]["_intake"].update(source_protocol)
+                yield packet
+        finally:
+            cursor.close()
 
 
 def _quote(name):
@@ -578,7 +600,7 @@ class AnalysisResult:
         self.directory = tempfile.TemporaryDirectory(prefix="weighing-analysis-")
         self.db_path = str(Path(self.directory.name) / "analysis.sqlite")
         self.source, self.config = str(source), config
-        self.mode = "原始数据重算"
+        self.mode = "原始数据重算（饮食饮水：" + ("原处理逻辑" if config.intake_filter_mode == "legacy" else "新滤波") + "）"
         self.bounds = (0.0, 0.0)
         self.count = 0
         self.source_parameters = []
@@ -612,7 +634,8 @@ class AnalysisResult:
     @staticmethod
     def _expand(table, row):
         if table == "packets":
-            row.update(json.loads(row.pop("comparison") or "{}"))
+            row.update({key: value for key, value in json.loads(row.pop("comparison") or "{}").items()
+                        if not key.startswith("_")})
         return row
 
     def stream(self, table, kind, channels, start, end):
@@ -636,6 +659,9 @@ class AnalysisResult:
         if table in {"samples", "events", "hourly"}:
             clauses.append("kind=?")
             args.append(kind)
+        if table == "packets":
+            column = {"food": "food", "water": "water", "weight": "body"}[kind]
+            clauses.append(f"{column} IS NOT NULL")
         sql = f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY {t},id"
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
@@ -652,6 +678,7 @@ class AnalysisResult:
             "source": self.source,
             "mode": self.mode,
             "algorithm": VERSION,
+            "intake_filter_mode": self.config.intake_filter_mode,
             "parameters": asdict(self.config),
             "source_parameters": self.source_parameters,
             "parameters_role": "读取已有结果时，算法阈值以source_parameters为准；parameters仅控制本程序重算与展示",
@@ -824,7 +851,7 @@ def build_analysis(
             progress("本机缓存暂不可用，本次继续分析。")
     cache_key = _digest(
         [
-            "analysis-cache-5",
+            "analysis-cache-7",
             revision,
             asdict(config),
             use_existing,
@@ -923,7 +950,8 @@ def analysis_data_revision(source):
                 table for table in tables
                 if re.fullmatch(r"Epoch_data_cage_[1-8]", table)
             ]
-            fields = tuple(dict.fromkeys(
+            selected.extend(table for table in tables if re.fullmatch(r"(?:DWM|EM)_monitor_data_cage_[1-8]", table))
+            fields = ("weight_num",) + tuple(dict.fromkeys(
                 name for aliases in ALIASES.values() for name in aliases
             ))
             signature = [str(path)]
@@ -1055,7 +1083,7 @@ def _create_schema(db):
     db.executescript(
         """
         CREATE TABLE packets(id INTEGER PRIMARY KEY,ch INT,seq TEXT,t REAL,start REAL,end REAL,food TEXT,water TEXT,body TEXT,legacy_body REAL,raw_source TEXT,comparison TEXT);
-        CREATE TABLE samples(id INTEGER PRIMARY KEY,ch INT,kind TEXT,packet INT,seq TEXT,idx INT,t REAL,acquired REAL,raw REAL,w0 REAL,net REAL,status TEXT,time_source TEXT);
+        CREATE TABLE samples(id INTEGER PRIMARY KEY,ch INT,kind TEXT,packet INT,seq TEXT,idx INT,t REAL,acquired REAL,raw REAL,w0 REAL,net REAL,status TEXT,time_source TEXT,filtered REAL);
         CREATE TABLE events(id INTEGER PRIMARY KEY,ch INT,kind TEXT,event_no INT,t1 REAL,t2 REAL,confirmed REAL,duration REAL,delay REAL,x REAL,y REAL,amount REAL,cumulative REAL,period TEXT,status TEXT);
         CREATE TABLE weights(id INTEGER PRIMARY KEY,ch INT,t REAL,confirmed REAL,delay REAL,start REAL,end REAL,w REAL,w0 REAL,weight REAL,sd REAL,status TEXT);
         CREATE TABLE hourly(id INTEGER PRIMARY KEY,ch INT,kind TEXT,hour REAL,period TEXT,value REAL,count INT);
@@ -1067,7 +1095,7 @@ def _create_schema(db):
 def _read_packets(result, source, db, cancel, progress, cache, revision, preview, channels):
     db.commit()
     target = (
-        cache / ("raw-" + _digest(["raw-cache-3", revision, sorted(channels)]) + ".sqlite")
+        cache / ("raw-" + _digest(["raw-cache-4", revision, sorted(channels)]) + ".sqlite")
         if cache
         else None
     )
@@ -1100,7 +1128,7 @@ def _read_packets(result, source, db, cancel, progress, cache, revision, preview
     per_channel_counts = {}
     for i, p in enumerate(source_rows(source, cancel, channels)):
         for key in p["comparison"]:
-            if key not in result.comparison_columns:
+            if not key.startswith("_") and key not in result.comparison_columns:
                 result.comparison_columns.append(key)
         db.execute(
             "INSERT INTO packets VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1110,8 +1138,8 @@ def _read_packets(result, source, db, cancel, progress, cache, revision, preview
                 stamp(p["t"]),
                 stamp(p["start"]),
                 stamp(p["end"]),
-                str(p["food"]) if p["food"] is not None else None,
-                str(p["water"]) if p["water"] is not None else None,
+                storage_value(p["food"]),
+                storage_value(p["water"]),
                 str(p["body"]) if p["body"] is not None else None,
                 number(p["legacy_body"]),
                 p["raw_source"],
@@ -1200,6 +1228,19 @@ def _populate_analysis(
             if use_existing
             else set()
         )
+        if imported & {"food", "water"}:
+            recompute = _raw_intake_kinds(source, cancel) & set(kinds)
+            if recompute:
+                imported -= recompute
+                for kind in recompute:
+                    db.execute("DELETE FROM events WHERE kind=?", (kind,))
+                    db.execute("DELETE FROM hourly WHERE kind=?", (kind,))
+                supplied = db.execute("SELECT value FROM metadata WHERE key='source_hourly_kinds'").fetchone()
+                if supplied:
+                    db.execute("UPDATE metadata SET value=? WHERE key='source_hourly_kinds'",
+                               (json.dumps(sorted(set(json.loads(supplied[0])) - recompute)),))
+                db.execute("DELETE FROM metadata WHERE key='source_summary'")
+                progress("检测到饮食/饮水原始30点，按新版稳定窗口重新分析…")
         if imported:
             result.mode = "附件已有结果：" + "、".join(
                 LABELS[k] for k in kinds if k in imported
@@ -1283,16 +1324,13 @@ def _populate_analysis(
             )
             intake = {
                 k: IntakeProcessor(
-                    getattr(config, k + "_threshold"), config, event_writer(k)
+                    getattr(config, k + "_threshold"), config, event_writer(k), k
                 )
                 for k in kinds
                 if k in {"food", "water"} and k not in imported
             }
-            if "food" in intake:
-                intake["food"].limit = config.spill_g
             unpackers = {
-                kind: PacketUnpacker(config.glitch_zero_thresh, config.timing)
-                for kind in kinds
+                "weight": PacketUnpacker(config.glitch_zero_thresh, config.timing)
             }
             for packet in db.execute(
                 "SELECT * FROM packets WHERE ch=? ORDER BY t,id", (ch,)
@@ -1320,28 +1358,46 @@ def _populate_analysis(
                 ):
                     if kind not in kinds:
                         continue
+                    if raw is None:
+                        continue
+                    intake_meta = json.loads(comparison or "{}").get("_intake", {})
+                    sample_acquired = (intake_meta.get(kind + "_time") or acquired) if kind != "weight" else acquired
                     arr = str(raw).split(",") if raw is not None else []
                     series = len(arr) > 1
                     if series:
-                        points = unpackers[kind].push(acquired, raw)
+                        if kind != "weight":
+                            unpackers.setdefault(kind, IntakePacketDecoder(intake_meta.get("interval", 1.0), intake_meta.get("order", "oldest_first"), start_time=intake_meta.get("start_time")))
+                        points = unpackers[kind].push(sample_acquired, raw)
                     elif raw is not None:
                         value = number(raw)
-                        points = [(0, acquired, value, "有效" if value is not None else "缺失")]
+                        if kind != "weight":
+                            unpackers.setdefault(kind, IntakePacketDecoder())
+                            points = unpackers[kind].push(sample_acquired, raw)
+                        else:
+                            points = [(0, acquired, value, "有效" if value is not None else "缺失")]
                     else:
                         points = []
                     for index, t, v, status in points:
+                        filtered = None
+                        filtered_state = None
+                        if kind in intake:
+                            intake[kind].processor.sample_interval = unpackers[kind].interval if series else None
                         if v is not None and status == "有效" and kind not in imported:
                             if kind == "weight":
                                 body.push(t, v, acquired)
                             else:
-                                intake[kind].push(t, v, acquired)
+                                filtered_state = intake[kind].push(t, v, sample_acquired)
+                        elif status == "缺失" and kind in intake:
+                            filtered_state = intake[kind].push(t, None, sample_acquired)
+                        if filtered_state is not None:
+                            filtered = filtered_state["filtered_weight"]
                         w0 = (
                             body.base
                             if kind == "weight" and kind not in imported
-                            else None
+                            else filtered_state["baseline_weight"] if filtered_state is not None else None
                         )
                         db.execute(
-                            "INSERT INTO samples VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "INSERT INTO samples VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (
                                 ch,
                                 kind,
@@ -1349,12 +1405,14 @@ def _populate_analysis(
                                 str(seq or ""),
                                 index + 1,
                                 t,
-                                acquired,
+                                sample_acquired,
                                 v,
                                 w0,
                                 v - w0 if v is not None and w0 is not None else None,
-                                status,
-                                "软件推定：" + config.timing if series else "轮次获取时间",
+                                ({"unstable": "等待稳定确认", "waiting_tare": "等待稳定基准", "large_drop": "大幅减重，待复核", "increase": "增重待确认", "zero_fault": "零值突降，待复核"}.get(filtered_state["status"], status)
+                                 if filtered_state is not None else status),
+                                ("按采样间隔还原（饮食饮水）" if kind != "weight" else "软件推定：" + config.timing) if series else "轮次获取时间",
+                                filtered,
                             ),
                         )
             # Unconfirmed tails deliberately remain uncounted, never fabricated events.
@@ -1396,6 +1454,20 @@ def _populate_analysis(
         )
         db.commit()
     return result
+
+
+def _raw_intake_kinds(source, cancel):
+    """Existing event sheets must not bypass the new filter when raw series exist."""
+    if Path(source).suffix.lower() != ".xlsx":
+        return set()
+    found = set()
+    for packet in source_rows(source, cancel):
+        for kind in ("food", "water"):
+            if packet[kind] is not None and len(sample_values(packet[kind])) > 1:
+                found.add(kind)
+        if len(found) == 2:
+            break
+    return found
 
 
 def _refresh_bounds(result, db):
