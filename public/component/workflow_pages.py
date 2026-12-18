@@ -9,6 +9,7 @@ two-dimensional trajectory analysis uses its matching per-cage CSV export.
 from __future__ import annotations
 
 import math
+import json
 import os
 import re
 import sqlite3
@@ -84,6 +85,7 @@ from public.util.epoch_display import (
 from public.util.consumption import load_consumption_baselines
 from public.util.experiment_module_selection import channel_module_enabled
 from public.function.weight.weight_preprocessing import has_weight_preprocessing, project_weight_rows, SAMPLE_TABLE
+from public.function.weight.analysis_queries import dashboard_payload
 from Module.mouse_trajectory.paths import EXPORT_DIR as TRAJECTORY_EXPORT_DIR
 from Module.new_monitor_data.ui.custom.table.TableCellDetailDialog import CellDetailDialog
 from Module.mouse_trajectory_analysis.analysis_core import (
@@ -133,16 +135,116 @@ class _PhysicalMillimeterPoint(tuple):
 COMPARE_METRIC_DEFINITIONS = (
     ("称重（g）", ("WM_weight_num", "weight_num", "body_weight", "weight", "称重", "重量")),
     ("饮食（g）", ("DWM_weight_num", "food_num", "food", "cumulative_food_amount", "饮食", "食物", "摄食")),
+    ("饮水（g）", ("cumulative_drinking_amount", "饮水累积量(g)", "EM_weight_num", "water_num", "water", "饮水重量", "饮水")),
     ("体温（°C）", ("temperature_num", "cage_inside_temperature", "body_temperature", "core_body_temperature", "体温", "温度")),
     ("氧气（%）", ("ZOS_oxygen_num", "氧浓度(%)")),
     ("二氧化碳（ppm）", ("UGC_air_pressure", "拟合后CO2")),
     ("跑轮", ("ENM_running_wheel_num", "running_wheel_num", "running_wheel_rotations", "跑轮", "跑轮圈数")),
-    ("VO₂ 氧耗量（mL/hr）", ("vo2_consumption", "VO2_L_min", "VO2_ml_min", "VO2", "vo2")),
-    ("VCO₂ 二氧化碳产生量（mL/hr）", ("vco2_production", "VCO2_L_min", "VCO2_ml_min", "VCO2", "vco2")),
-    ("RER 呼吸熵", ("rer_rq_filtered", "rer_rq", "RER", "RQ", "respiratory_exchange_ratio")),
-    ("EE 能量消耗（kcal/hr）", ("ee_energy_expenditure", "EE_kcal_hr", "EE", "energy_expenditure")),
+    ("VO₂ 氧耗量（mL/hr）", ("vo2_consumption", "VO2_L_min", "VO2_ml_min", "VO2", "vo2", "VO2氧耗量(L/min)", "VO2氧耗量(mL/hr)", "VO2耗氧量")),
+    ("VCO₂ 二氧化碳产生量（mL/hr）", ("vco2_production", "VCO2_L_min", "VCO2_ml_min", "VCO2", "vco2", "VCO2二氧化碳产生量(L/min)", "VCO2二氧化碳产生量(mL/hr)", "VCO2二氧化碳产率")),
+    ("RER 呼吸熵", ("rer_rq_filtered", "rer_rq", "RER", "RQ", "respiratory_exchange_ratio", "呼吸熵", "呼吸商")),
+    ("EE 能量消耗（kcal/hr）", ("ee_energy_expenditure", "EE_kcal_hr", "EE", "energy_expenditure", "EE能量消耗(kcal/hr)", "能量消耗")),
 )
 COMPARE_METRIC_LABELS = [label for label, _aliases in COMPARE_METRIC_DEFINITIONS]
+PROCESSED_ANALYSIS_METRICS = {0: "weight", 1: "food", 2: "water"}
+
+
+def _processed_analysis_channel_series(
+    result: Any,
+    metric_index: int,
+    channels: Iterable[int],
+    start: Any = None,
+    end: Any = None,
+    preview_limit: Optional[int] = None,
+    time_range: Optional[tuple[float, float]] = None,
+    cancel=lambda: False,
+    aggregate: bool = True,
+) -> Optional[list[tuple[str, list[tuple[str, float]]]]]:
+    """Project processed weight/food/water results into the dual-axis format.
+
+    ``None`` means there is no compatible analysis result, so callers may use
+    the existing persisted-data fallback. An empty list means the selected
+    analysis result is valid but contains no processed values for these
+    channels.
+    """
+    kind = PROCESSED_ANALYSIS_METRICS.get(int(metric_index))
+    if result is None or kind is None:
+        return None
+    bounds = getattr(result, "bounds", (None, None))
+    try:
+        range_start = float(start if start is not None else bounds[0])
+        range_end = float(end if end is not None else bounds[1])
+    except (IndexError, TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(range_start) or not math.isfinite(range_end) or range_end <= range_start:
+        return None
+    selected = sorted({int(channel) for channel in channels})
+    if not selected:
+        return []
+    if aggregate:
+        dashboard = dashboard_payload(
+            result, kind, selected, range_start, range_end, cancel
+        )
+    else:
+        dashboard = {channel: {"events": [], "weights": []} for channel in selected}
+        table = "weights" if kind == "weight" else "events"
+        for row in result.stream(table, kind, selected, range_start, range_end):
+            if cancel():
+                raise InterruptedError()
+            try:
+                channel = int(row["ch"])
+                timestamp = float(row["t"] if kind == "weight" else row["t2"])
+                value = float(row["weight"] if kind == "weight" else row["amount"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if row.get("status") != "有效" or not math.isfinite(timestamp) or not math.isfinite(value):
+                continue
+            dashboard.setdefault(channel, {"events": [], "weights": []})[
+                "weights" if kind == "weight" else "events"
+            ].append((timestamp, value))
+    projected: list[tuple[str, list[tuple[str, float]]]] = []
+    for channel in selected:
+        data = dashboard.get(channel, dashboard.get(str(channel), {})) or {}
+        points: list[tuple[float, float]] = []
+        if kind == "weight":
+            for row in data.get("weights", ()):
+                try:
+                    timestamp, value = float(row[0]), float(row[1])
+                except (IndexError, TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(timestamp) and math.isfinite(value):
+                    points.append((timestamp, value))
+        else:
+            events = []
+            for row in data.get("events", ()):
+                try:
+                    timestamp, amount = float(row[0]), float(row[1])
+                except (IndexError, TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(timestamp) and math.isfinite(amount):
+                    events.append((timestamp, amount))
+            if events:
+                points.append((range_start, 0.0))
+                cumulative = 0.0
+                for timestamp, amount in events:
+                    cumulative += amount
+                    points.append((timestamp, cumulative))
+        if not points:
+            continue
+        if time_range is not None:
+            low, high = map(float, time_range)
+            preceding = [point for point in points if point[0] < low]
+            visible = [point for point in points if low <= point[0] <= high]
+            if preceding and (not visible or visible[0][0] > low):
+                points = [(low, preceding[-1][1]), *visible]
+            else:
+                points = visible
+        series = [(str(timestamp), value) for timestamp, value in points]
+        if series:
+            if preview_limit is not None:
+                series = extrema_preview(series, preview_limit)
+            projected.append((f"CH{channel:02d}", series))
+    return projected
 
 
 def _provider_value(provider: Any) -> Mapping[str, Any]:
@@ -202,6 +304,16 @@ def _numbers(value: Any) -> list[float]:
     else:
         values = (value,)
     return [number for item in values if (number := _number(item)) is not None]
+
+
+def _metabolic_rate_to_ml_hr(value: float, column_name: Any) -> float:
+    """Convert persisted VO2/VCO2 units to the comparison chart's mL/hr."""
+    column = str(column_name or "").casefold().replace(" ", "")
+    if "ml/hr" in column or "ml/h" in column or "毫升/小时" in column:
+        return float(value)
+    if "ml/min" in column or "毫升/分钟" in column:
+        return float(value) * 60.0
+    return float(value) * L_MIN_TO_ML_HR
 
 
 def _table_matches_channel(table_name: Any, channel: int) -> bool:
@@ -298,6 +410,7 @@ class _BaseWorkflowPage(QWidget):
             QPushButton:hover { background:#eef7ff; }
             QPushButton:checked { color:#fff; background:#2389da; border-color:#2389da; }
             QPushButton#primary { color:#fff; background:#2389da; border-color:#2389da; }
+            QPushButton#analysisDisabled:disabled { color:#7c8b99; background:#e7edf3; border-color:#d8e1ea; }
             QPushButton#danger { color:#fff; background:#e6545b; border-color:#e6545b; }
             QProgressBar { min-height:8px; max-height:8px; border:0; border-radius:4px; background:#e5f1fb; }
             QProgressBar::chunk { border-radius:4px; background:#47a4e9; }
@@ -3411,7 +3524,7 @@ class DualAxisChart(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if not self.left and not self.right:
             painter.setPen(QColor("#7191b2"))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "请选择左右轴采集模块并勾选通道")
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "当前选择的通道和指标没有可用数据")
             painter.end()
             return
 
@@ -3424,6 +3537,8 @@ class DualAxisChart(QWidget):
             (label, [point for point in points if view_low <= point[0] <= view_high])
             for label, points in self._right_points
         ]
+        has_visible_left = any(points for _label, points in visible_left)
+        has_visible_right = any(points for _label, points in visible_right)
         left_low, left_high, left_step = self._axis_bounds(
             [value for _label, points in visible_left for _time, value in points]
         )
@@ -3474,6 +3589,8 @@ class DualAxisChart(QWidget):
             (visible_right, right_low, right_high, Qt.PenStyle.DashLine),
         ):
             axis_span = max(axis_high - axis_low, 1e-12)
+            axis_label = self._left_axis_label if line_style == Qt.PenStyle.SolidLine else self._right_axis_label
+            step_line = "饮食" in axis_label or "饮水" in axis_label
             for series_index, (_label, points) in enumerate(series):
                 points = self._decimate(
                     points,
@@ -3482,6 +3599,7 @@ class DualAxisChart(QWidget):
                 if not points:
                     continue
                 path = QPainterPath()
+                previous_y = None
                 for index, (timestamp, value) in enumerate(points):
                     x = rect.left() + (timestamp - x_low) / (x_high - x_low) * rect.width()
                     y = rect.bottom() - (value - axis_low) / axis_span * rect.height()
@@ -3489,9 +3607,25 @@ class DualAxisChart(QWidget):
                     if index == 0:
                         path.moveTo(point)
                     else:
+                        if step_line and previous_y is not None:
+                            path.lineTo(QPointF(x, previous_y))
                         path.lineTo(point)
+                    previous_y = y
                 painter.setPen(QPen(QColor(self._channel_color(_label, series_index)), 1.9, line_style))
                 painter.drawPath(path)
+
+        if not has_visible_left or not has_visible_right:
+            painter.setPen(QColor("#8199af"))
+            if not has_visible_left and not has_visible_right:
+                message = "当前选择的通道和指标没有可用数据"
+                message_rect = rect
+            elif not has_visible_left:
+                message = "左侧所选指标暂无可用数据"
+                message_rect = QRect(rect.left() + 12, rect.top() + 8, rect.width() // 2 - 24, 24)
+            else:
+                message = "右侧所选指标暂无可用数据"
+                message_rect = QRect(rect.center().x() + 12, rect.top() + 8, rect.width() // 2 - 24, 24)
+            painter.drawText(message_rect, Qt.AlignmentFlag.AlignCenter, message)
 
         legend_x = rect.left()
         legend_y = rect.bottom() + 48
@@ -4695,6 +4829,9 @@ class LegacyTrajectoryImageGrid(QWidget):
 class DataAnalysisPage(_BaseWorkflowPage):
     """P6 behaviour analysis and historical trajectory view."""
 
+    analysis_requested = pyqtSignal()
+    analysis_completed = pyqtSignal(bool, str)
+
     LIVE_EXPERIMENT_KEY = "__LIVE_EXPERIMENT__"
 
     _ANALYSIS_EXPORT_META = {
@@ -4709,11 +4846,12 @@ class DataAnalysisPage(_BaseWorkflowPage):
         "recognition": {"title": "行为识别统计图", "data": "行为识别数据", "filename": "behavior_recognition"},
         "infrared": {"title": "红外温度折线图", "data": "红外温度数据", "filename": "infrared_temperature"},
     }
-    def __init__(self, context_provider: Any = None, health_source: Any = None, parent=None, historical_source=None):
+    def __init__(self, context_provider: Any = None, health_source: Any = None, parent=None, historical_source=None, trend_source_provider=None):
         self._historical_source = historical_source if historical_source is not None else HistoricalMonitorSource()
         self._historical_table: Optional[HistoricalMonitorTable] = None
         self._base_context_provider = context_provider
         self._base_health_source = health_source
+        self._trend_source_provider = trend_source_provider
         self._selected_experiment_db_path: Optional[str] = None
         self._selected_experiment_excel_path: Optional[str] = None
         self._selected_experiment_selection_path: Optional[str] = None
@@ -4756,10 +4894,25 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._csv_export_worker: Optional[_AnalysisCsvExporter] = None
         self._analysis_requested_key: Optional[tuple[Any, ...]] = None
         self._analysis_completed_key: Optional[tuple[Any, ...]] = None
+        self._analysis_enabled = False
+        self._explicit_analysis_pending = False
+        self._explicit_analysis_started_at = 0.0
+        self._explicit_analysis_finish_scheduled = False
+        self._explicit_analysis_generation = 0
+        self._explicit_analysis_workbook_pending = False
+        self._explicit_analysis_workbook_error = ""
+        self._explicit_analysis_result: Optional[tuple[bool, str]] = None
+        self._analysis_sources_locked = False
+        self._analysis_result_success: Optional[bool] = None
+        self._analysis_result_error = ""
+        self._analysis_force_pending = False
         self._analysis_started_at = 0.0
         self._analysis_next_allowed_at = 0.0
         self._compare_viewport: Optional[tuple[float, float]] = None
         self._left_channels: set[int] = {1}; self._right_channels: set[int] = {1}
+        self._compare_refresh_sides: Optional[set[str]] = None
+        self._compare_last_refresh_sides: set[str] = {"left", "right"}
+        self._compare_axis_cache_keys: dict[str, tuple[Any, ...]] = {}
         self._compare_left_series: list[tuple[str, float]] = []
         self._compare_right_series: list[tuple[str, float]] = []
         self._compare_left_channel_series: list[tuple[str, list[tuple[str, float]]]] = []
@@ -4774,9 +4927,126 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._background_stopping = False
         super().start_refresh()
 
+    def start_analysis(self) -> bool:
+        """Start an independent P6 analysis for the selected historical experiment."""
+        if self._explicit_analysis_pending:
+            return False
+        selected = str(self.experiment_time_combo.currentData() or "")
+        if selected == self.LIVE_EXPERIMENT_KEY or self._live_analysis_mode:
+            self.compare_export_status.setText("实时数据由系统自动分析，无需手动启动。")
+            self._update_analysis_action_state()
+            return False
+        has_source = bool(
+            self._selected_experiment_excel_path or self._selected_experiment_db_path
+        )
+        if not has_source:
+            self.compare_export_status.setText("请先选择或打开实验文件，再开始分析。")
+            return False
+        self._analysis_enabled = True
+        self._explicit_analysis_pending = True
+        self._explicit_analysis_started_at = time.monotonic()
+        self._explicit_analysis_finish_scheduled = False
+        self._explicit_analysis_workbook_pending = False
+        self._explicit_analysis_workbook_error = ""
+        self._explicit_analysis_result = None
+        self._explicit_analysis_generation += 1
+        self._analysis_completed_key = None
+        self._analysis_result_success = None
+        self._analysis_result_error = ""
+        self._background_stopping = False
+        self._update_analysis_action_state()
+        self._set_historical_loading(True, "正在分析…")
+        if self._selected_experiment_excel_path:
+            self._explicit_analysis_workbook_pending = self._start_historical_workbook_load(
+                self._selected_experiment_excel_path
+            )
+        self.refresh()
+        self._schedule_analysis_refresh(force=True)
+        return True
+
+    def _finish_explicit_analysis(self, success: bool, detail: str) -> None:
+        if not self._explicit_analysis_pending:
+            return
+        self._explicit_analysis_result = (bool(success), str(detail))
+        self._maybe_complete_explicit_analysis()
+
+    def _maybe_complete_explicit_analysis(self) -> None:
+        if not self._explicit_analysis_pending or self._explicit_analysis_workbook_pending:
+            return
+        if self._explicit_analysis_result is None:
+            return
+        if self._explicit_analysis_workbook_error:
+            result = (
+                False,
+                f"历史实验文件读取失败：{self._explicit_analysis_workbook_error}",
+            )
+        else:
+            result = self._explicit_analysis_result
+        if self._explicit_analysis_finish_scheduled:
+            return
+        minimum_indicator_ms = 1000
+        elapsed_ms = int((time.monotonic() - self._explicit_analysis_started_at) * 1000)
+        remaining_ms = max(0, minimum_indicator_ms - elapsed_ms)
+        if remaining_ms:
+            self._explicit_analysis_finish_scheduled = True
+            generation = self._explicit_analysis_generation
+            QTimer.singleShot(
+                remaining_ms,
+                lambda g=generation, ok=result[0], message=result[1]: self._complete_explicit_analysis(
+                    g, ok, message
+                ),
+            )
+            return
+        self._complete_explicit_analysis(
+            self._explicit_analysis_generation, result[0], result[1]
+        )
+
+    def _complete_explicit_analysis(self, generation: int, success: bool, detail: str) -> None:
+        if generation != self._explicit_analysis_generation:
+            return
+        if not self._explicit_analysis_pending:
+            return
+        self._explicit_analysis_pending = False
+        self._explicit_analysis_finish_scheduled = False
+        self._explicit_analysis_workbook_pending = False
+        self._explicit_analysis_workbook_error = ""
+        self._explicit_analysis_result = None
+        self._set_historical_loading(False)
+        self._update_analysis_action_state()
+        self.analysis_completed.emit(bool(success), str(detail))
+
+    def _reset_analysis_for_source_change(self) -> None:
+        self._explicit_analysis_generation += 1
+        self._analysis_enabled = False
+        self._explicit_analysis_pending = False
+        self._explicit_analysis_finish_scheduled = False
+        self._explicit_analysis_workbook_pending = False
+        self._explicit_analysis_workbook_error = ""
+        self._explicit_analysis_result = None
+        self._analysis_requested_key = None
+        self._analysis_completed_key = None
+        self._analysis_force_pending = False
+        self._cancel_live_snapshot_worker(clear_snapshot=True)
+        worker = self._analysis_worker
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+        if hasattr(self, "compare_export_status"):
+            self.compare_export_status.setText("实验已选择，点击“开始分析”后处理数据。")
+        if hasattr(self, "analysis_loading_label"):
+            self._set_historical_loading(False)
+        if hasattr(self, "analysis_start_button"):
+            self._update_analysis_action_state()
+
     def stop_refresh(self) -> None:
-        self._background_stopping = True
         super().stop_refresh()
+        if self._explicit_analysis_pending:
+            # An explicitly requested P6 analysis must finish if the user
+            # switches to another workspace while it runs.
+            self._background_stopping = False
+            return
+        if self._live_analysis_mode:
+            self._set_historical_loading(False)
+        self._background_stopping = True
         if self._csv_export_worker is not None:
             self._csv_export_worker.requestInterruption()
             self._csv_export_worker.wait(3000)
@@ -4795,6 +5065,10 @@ class DataAnalysisPage(_BaseWorkflowPage):
                 pass
 
     def shutdown_background_tasks(self, timeout_ms=5000) -> bool:
+        self._explicit_analysis_pending = False
+        self._explicit_analysis_workbook_pending = False
+        self._explicit_analysis_result = None
+        self._analysis_enabled = False
         self.stop_refresh()
         self._cancel_historical_workbook_loads()
         success = True
@@ -4854,19 +5128,35 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self.experiment_time_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.experiment_time_combo.currentIndexChanged.connect(self._experiment_time_changed)
         experiment_row.addWidget(self.experiment_time_combo, 1)
-        self.refresh_experiment_times_button = QPushButton("刷新")
-        self.refresh_experiment_times_button.clicked.connect(self.refresh_experiment_times)
-        self.analysis_loading_label = QLabel("加载中…")
-        self.analysis_loading_label.setProperty("chip", True)
-        self.analysis_loading_label.setProperty("tone", "info")
-        self.analysis_loading_label.setVisible(False)
-        experiment_row.addWidget(self.analysis_loading_label)
+        self.open_experiment_file_button = QPushButton("打开实验文件")
+        self.open_experiment_file_button.clicked.connect(self._open_experiment_file)
+        experiment_row.addWidget(self.open_experiment_file_button)
+        self.analysis_start_button = QPushButton("开始分析")
+        self.analysis_start_button.setObjectName("primary")
+        self.analysis_start_button.clicked.connect(
+            lambda _checked=False: self.analysis_requested.emit()
+        )
+        experiment_row.addWidget(self.analysis_start_button)
         self.live_analysis_status_label = QLabel("")
         self.live_analysis_status_label.setProperty("hint", True)
         self.live_analysis_status_label.setMinimumWidth(260)
         experiment_row.addWidget(self.live_analysis_status_label)
+        self.analysis_loading_label = QLabel("◴ 加载中…")
+        self.analysis_loading_label.setProperty("chip", True)
+        self.analysis_loading_label.setProperty("tone", "info")
+        self.analysis_loading_label.setVisible(False)
+        experiment_row.addWidget(self.analysis_loading_label)
+        self._analysis_loading_frames = ("◴", "◷", "◶", "◵")
+        self._analysis_loading_frame_index = 0
+        self._analysis_loading_timer = QTimer(self)
+        self._analysis_loading_timer.setInterval(110)
+        self._analysis_loading_timer.timeout.connect(self._advance_analysis_loading_spinner)
+        self._analysis_loading_text = "加载中…"
+        self.refresh_experiment_times_button = QPushButton("刷新")
+        self.refresh_experiment_times_button.clicked.connect(self.refresh_experiment_times)
         experiment_row.addWidget(self.refresh_experiment_times_button)
         layout.addLayout(experiment_row)
+        self._update_analysis_action_state()
         self._header(layout, "DATA ANALYSIS", "数据分析 · 高级统计", "实时实验固定显示最近 1 小时数据；历史实验仍按已保存 Excel / 轨迹 CSV 读取，实时快照允许有几秒延迟。")
         summary = QGridLayout(); self.metric_labels = {}
         for index, (key, title) in enumerate((("patterns", "行为模式"), ("main_behavior", "主导行为"), ("night_day", "昼夜活动比"), ("coverage", "轨迹覆盖度"), ("heat", "平均活动"), ("alerts", "异常通道"))):
@@ -4879,21 +5169,19 @@ class DataAnalysisPage(_BaseWorkflowPage):
         for channel in range(1, 9):
             button = QPushButton(f"CH{channel:02d}"); button.setCheckable(True); button.setChecked(channel == 1); button.clicked.connect(lambda _checked=False, value=channel: self._select_channel(value)); self.channel_group.addButton(button, channel); self.channel_buttons.append(button); channel_row.addWidget(button)
         channel_row.addStretch(1); bio_layout.addLayout(channel_row); self.bio_label = QLabel("暂无该通道真实数据"); self.bio_label.setProperty("hint", True); bio_layout.addWidget(self.bio_label); layout.addWidget(bio_card)
-        self._header(layout, "COMPARE", "数据对比图", "左右坐标分别选择一个采集指标和一个通道；未选通道或没有真实数据时，图表保持空白。")
+        self._header(layout, "COMPARE", "通道趋势与数据对比", "左右分别选择指标和一个或多个通道；称重、饮食、饮水显示所选通道趋势，其他指标保留原始数据对比。")
         compare_grid = QGridLayout(); compare_grid.setHorizontalSpacing(14)
         left_card, self.left_metric, self.left_channel_buttons = self._axis_compare_card(
-            "左轴 · 主坐标", "info", COMPARE_METRIC_LABELS, self._left_channels
+            "左侧图表 · 指标", "info", COMPARE_METRIC_LABELS, self._left_channels
         )
         right_card, self.right_metric, self.right_channel_buttons = self._axis_compare_card(
-            "右轴 · 副坐标", "warning", COMPARE_METRIC_LABELS, self._right_channels
+            "右侧图表 · 指标", "warning", COMPARE_METRIC_LABELS, self._right_channels
         )
         compare_grid.addWidget(left_card, 0, 0); compare_grid.addWidget(right_card, 0, 1)
         layout.addLayout(compare_grid)
         compare_chart = QFrame(); compare_chart.setProperty("card", True); chart_layout = QVBoxLayout(compare_chart); chart_layout.setContentsMargins(14, 12, 14, 12)
-        chart_title = QLabel("对比曲线（近 1 小时 · 左右双轴）"); chart_title.setProperty("title", True); chart_layout.addWidget(chart_title)
-        chart_hint = QLabel("左轴使用蓝色，右轴使用橙色；只有左右通道都选中并存在真实采集数据时才绘制曲线。")
-        chart_title.setText("对比曲线（所选实验全部数据 · 左右双轴）")
-        chart_hint.setText("实时实验显示最近 1 小时真实采集数据；历史实验显示所选实验数据。")
+        chart_title = QLabel("通道趋势图 / 数据对比图"); chart_title.setProperty("title", True); chart_layout.addWidget(chart_title)
+        chart_hint = QLabel("左右轴保持双轴曲线；称重、饮食、饮水读取处理结果，每个勾选通道各显示一条线。")
         chart_hint.setProperty("hint", True); chart_hint.setWordWrap(True); chart_layout.addWidget(chart_hint)
         export_row = QHBoxLayout()
         export_row.addStretch(1)
@@ -4906,16 +5194,17 @@ class DataAnalysisPage(_BaseWorkflowPage):
         chart_layout.addLayout(export_row)
         self.compare_canvas = DualAxisChart()
         self.compare_canvas.viewport_changed.connect(self._compare_viewport_changed)
+        self.compare_canvas.setMinimumHeight(360)
+        self.compare_canvas.setMaximumHeight(420)
         chart_layout.addWidget(self.compare_canvas, 1)
         self._register_zoomable_chart(self.compare_canvas, "对比曲线")
         layout.addWidget(compare_chart)
         self.compare_export_status = QLabel("")
         self.compare_export_status.setProperty("hint", True)
         chart_layout.addWidget(self.compare_export_status)
-        # Match the established view: oxygen on the primary axis and carbon
-        # dioxide on the secondary axis, while retaining all five choices.
-        self.left_metric.setCurrentIndex(3)
-        self.right_metric.setCurrentIndex(4)
+        # Keep the established oxygen/carbon dioxide defaults for raw metrics.
+        self.left_metric.setCurrentIndex(4)
+        self.right_metric.setCurrentIndex(5)
         behaviour_grid = QGridLayout()
         heat_card, _, _ = self._card("行动轨迹 · 活动热力图", "", "颜色由真实轨迹点密度计算"); heat_layout = heat_card.layout(); self.heatmap_canvas = TrajectoryCanvas(); heat_layout.addWidget(self.heatmap_canvas, 1); self._register_zoomable_chart(self.heatmap_canvas, "活动热力图")
         history_card, _, _ = self._card("历史 3D 轨迹", "", "动画描述轨迹变动"); history_layout = history_card.layout(); self.history_canvas = TrajectoryCanvas(); history_layout.addWidget(self.history_canvas, 1); self._register_zoomable_chart(self.history_canvas, "历史 3D 轨迹"); self.play_button = QPushButton("播放历史轨迹"); self.play_button.clicked.connect(self._start_animation); history_layout.addWidget(self.play_button)
@@ -5059,13 +5348,23 @@ class DataAnalysisPage(_BaseWorkflowPage):
         label = getattr(self, "live_analysis_status_label", None)
         if label is None:
             return
+        if not self._analysis_enabled:
+            label.setText(
+                "历史实验：等待点击开始分析"
+                if not self._live_analysis_mode
+                else "实时分析：自动分析已开启"
+            )
+            return
         if not self._live_analysis_mode:
             label.setText("历史实验：按已保存数据读取")
             return
         source = self._live_source_database_path()
         worker = self._live_snapshot_worker
+        analysis_worker = self._analysis_worker
         if worker is not None and worker.isRunning():
             label.setText("实时分析：正在生成数据库快照…")
+        elif analysis_worker is not None and analysis_worker.isRunning():
+            label.setText("实时分析：正在处理最新数据…")
         elif source is None:
             if self._live_context_status() in {"starting", "running", "monitoring", "stopping"}:
                 label.setText("实时分析：等待当前实验数据库…")
@@ -5108,6 +5407,10 @@ class DataAnalysisPage(_BaseWorkflowPage):
         worker.deleteLater()
         if not self._background_stopping:
             self._update_live_analysis_status()
+            if self._explicit_analysis_pending and self._live_snapshot_error:
+                self._finish_explicit_analysis(
+                    False, f"实时实验快照失败：{self._live_snapshot_error}"
+                )
 
     def _live_snapshot_loaded(
         self,
@@ -5135,9 +5438,13 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._live_snapshot_error = str(error)
         logger.warning(f"实时分析快照失败：{error}")
         self._update_live_analysis_status()
+        if self._explicit_analysis_pending:
+            self._set_historical_loading(True, "实时实验快照失败，正在结束任务…", "fault")
+        else:
+            self._set_historical_loading(False)
 
     def _maybe_start_live_snapshot(self) -> None:
-        if not self._live_analysis_mode:
+        if not self._analysis_enabled or not self._live_analysis_mode:
             return
         worker = self._live_snapshot_worker
         if worker is not None and worker.isRunning():
@@ -5187,6 +5494,11 @@ class DataAnalysisPage(_BaseWorkflowPage):
     def _activate_live_analysis(self, refresh_page: bool = True) -> None:
         self._reset_compare_viewport()
         self._live_analysis_mode = True
+        self._analysis_enabled = True
+        self._explicit_analysis_pending = False
+        self._explicit_analysis_workbook_pending = False
+        self._explicit_analysis_workbook_error = ""
+        self._explicit_analysis_result = None
         self._selected_experiment_selection_path = self.LIVE_EXPERIMENT_KEY
         self._selected_experiment_db_path = None
         self._selected_experiment_excel_path = None
@@ -5201,6 +5513,9 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._historical_source.clear()
         self._set_historical_loading(False)
         self._live_snapshot_error = ""
+        if hasattr(self, "compare_export_status"):
+            self.compare_export_status.setText("实时数据自动分析中；选择历史实验后可手动开始分析。")
+        self._update_analysis_action_state()
         self._update_live_analysis_status()
         if hasattr(self, "trajectory_experiment_combo"):
             self.refresh_trajectory_experiments()
@@ -5259,14 +5574,14 @@ class DataAnalysisPage(_BaseWorkflowPage):
         # transient data.db directory as if an exported experiment exists.
         workbooks = scan_experiment_files(self._experiment_storage_root())
         records = [
-            (f"{item.started_at:%Y-%m-%d %H:%M:%S.%f}"[:-3] + f" · Excel（{item.experiment_name or '实验'}）", str(item.path))
+            (Path(item.path).name, str(item.path))
             for item in workbooks
         ]
         trajectory_exports = scan_trajectory_experiments(TRAJECTORY_EXPORT_DIR)
         for item in trajectory_exports:
             if any(abs((item.started_at - workbook.started_at).total_seconds()) <= 300 for workbook in workbooks):
                 continue
-            records.append((f"{item.started_at:%Y-%m-%d %H:%M:%S.%f}"[:-3] + " · 轨迹 CSV", str(item.path)))
+            records.append((Path(item.path).name, str(item.path)))
         if records:
             return records
 
@@ -5369,7 +5684,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
 
     def _activate_monitor_workbook(self, workbook_path: Optional[str]) -> None:
         """Make a matched monitor Excel file the active historical source."""
-        if not workbook_path:
+        if not self._analysis_enabled or not workbook_path:
             return
         workbook_path = os.path.abspath(str(workbook_path))
         current = self._selected_experiment_excel_path
@@ -5445,9 +5760,21 @@ class DataAnalysisPage(_BaseWorkflowPage):
                 if preferred is None and os.path.isfile(str(current)):
                     preferred = os.path.abspath(str(current))
         records = self._scan_experiment_times()
+        selected_path = self._selected_experiment_selection_path
+        if (
+            selected_path
+            and selected_path != self.LIVE_EXPERIMENT_KEY
+            and os.path.isfile(selected_path)
+            and Path(selected_path).suffix.lower() in {".xlsx", ".db", ".sqlite", ".sqlite3"}
+        ):
+            selected_normalized = os.path.normcase(os.path.abspath(selected_path))
+            if not any(
+                os.path.normcase(os.path.abspath(path)) == selected_normalized
+                for _label, path in records
+            ):
+                records.append((Path(selected_path).name, selected_path))
         live_record = self._live_experiment_record()
-        if live_record is not None:
-            records.insert(0, live_record)
+        records.insert(0, live_record or ("实时数据（自动分析）", self.LIVE_EXPERIMENT_KEY))
         self.experiment_time_combo.blockSignals(True)
         try:
             self.experiment_time_combo.clear()
@@ -5466,19 +5793,85 @@ class DataAnalysisPage(_BaseWorkflowPage):
         if selected_data == self.LIVE_EXPERIMENT_KEY:
             self._activate_live_analysis(refresh_page=False)
             self.refresh()
-        elif not initial_selection:
+        elif selected_data:
             self._experiment_time_changed(selected_index)
         else:
-            self.refresh()
+            self._experiment_time_changed(selected_index)
     @staticmethod
     def _workbook_cache_key(path: str) -> tuple[Any, ...]:
         source = Path(path)
         stat = source.stat()
         return (str(source.resolve()), stat.st_size, stat.st_mtime_ns)
 
+    def _advance_analysis_loading_spinner(self) -> None:
+        self._analysis_loading_frame_index = (
+            self._analysis_loading_frame_index + 1
+        ) % len(self._analysis_loading_frames)
+        self.analysis_loading_label.setText(
+            f"{self._analysis_loading_frames[self._analysis_loading_frame_index]} "
+            f"{self._analysis_loading_text}"
+        )
+
+    def _update_analysis_action_state(self) -> None:
+        button = getattr(self, "analysis_start_button", None)
+        if button is None:
+            return
+        selected = str(self.experiment_time_combo.currentData() or "")
+        is_live = selected == self.LIVE_EXPERIMENT_KEY or (
+            self._live_analysis_mode and not selected
+        )
+        if is_live:
+            button.setText("开始分析")
+            button.setEnabled(False)
+        elif self._explicit_analysis_pending:
+            button.setText("分析中…")
+            button.setEnabled(False)
+        else:
+            button.setText("开始分析")
+            button.setEnabled(bool(
+                selected and (
+                    self._selected_experiment_excel_path
+                    or self._selected_experiment_db_path
+                    or os.path.isfile(selected)
+                )
+            ))
+        target_object_name = "analysisDisabled" if is_live else "primary"
+        if button.objectName() != target_object_name:
+            button.setObjectName(target_object_name)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            button.update()
+        controls_enabled = not self._explicit_analysis_pending and not self._analysis_sources_locked
+        self.experiment_time_combo.setEnabled(controls_enabled)
+        self.open_experiment_file_button.setEnabled(controls_enabled)
+        self.refresh_experiment_times_button.setEnabled(controls_enabled)
+
+    def set_analysis_sources_locked(self, locked: bool) -> None:
+        self._analysis_sources_locked = bool(locked)
+        self._update_analysis_action_state()
+
     def _set_historical_loading(self, loading: bool, text: str = "加载中…", tone: str = "info") -> None:
-        self._set_chip(self.analysis_loading_label, text, tone)
+        if not loading and self._explicit_analysis_pending:
+            loading = True
+            if self._explicit_analysis_workbook_pending:
+                text = "正在读取实验文件…"
+            else:
+                text = "正在生成分析结果…"
+            tone = "info"
+        self._analysis_loading_text = text
+        self._set_chip(
+            self.analysis_loading_label,
+            f"{self._analysis_loading_frames[self._analysis_loading_frame_index]} {text}"
+            if loading and tone == "info"
+            else text,
+            tone,
+        )
         self.analysis_loading_label.setVisible(bool(loading))
+        if loading and tone == "info":
+            if not self._analysis_loading_timer.isActive():
+                self._analysis_loading_timer.start()
+        else:
+            self._analysis_loading_timer.stop()
 
     def _cancel_historical_workbook_loads(self) -> None:
         self._historical_load_generation += 1
@@ -5486,20 +5879,24 @@ class DataAnalysisPage(_BaseWorkflowPage):
             if worker.isRunning():
                 worker.requestInterruption()
 
-    def _start_historical_workbook_load(self, path: str) -> None:
+    def _start_historical_workbook_load(self, path: str) -> bool:
+        if not self._analysis_enabled:
+            return False
         try:
             cache_key = self._workbook_cache_key(path)
         except OSError as error:
             self._cancel_historical_workbook_loads()
             self._historical_table = None
+            if self._explicit_analysis_pending:
+                self._explicit_analysis_workbook_error = str(error)
             self._set_historical_loading(True, f"加载失败：{error}", "fault")
             self._historical_source.failed(path, str(error))
-            return
+            return False
         if cache_key == self._legacy_comparison_cache_key:
             self._set_historical_loading(False)
             if self._historical_table is not None and self._historical_source.table is not self._historical_table:
                 self._historical_source.ready(self._historical_table)
-            return
+            return False
         if any(
             worker.isRunning() and worker.cache_key == cache_key
             and worker.generation == self._historical_load_generation
@@ -5507,7 +5904,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
             for worker in self._historical_workers
         ):
             self._set_historical_loading(True)
-            return
+            return True
 
         self._cancel_historical_workbook_loads()
         self._historical_table = None
@@ -5520,6 +5917,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
         worker.finished.connect(self._historical_worker_finished)
         self._set_historical_loading(True)
         worker.start()
+        return True
 
     def _historical_worker_finished(self) -> None:
         worker = self.sender()
@@ -5541,9 +5939,26 @@ class DataAnalysisPage(_BaseWorkflowPage):
             return
         try:
             current_key = self._workbook_cache_key(self._selected_experiment_excel_path or "")
-        except OSError:
+        except OSError as error:
+            if self._explicit_analysis_pending and self._explicit_analysis_workbook_pending:
+                self._explicit_analysis_workbook_pending = False
+                self._explicit_analysis_workbook_error = str(error)
+                self._set_historical_loading(
+                    True, "历史实验文件读取失败，正在结束分析…"
+                )
+                self._historical_source.failed(
+                    self._selected_experiment_excel_path or "", str(error)
+                )
+                self._maybe_complete_explicit_analysis()
+                if self._explicit_analysis_pending and self._explicit_analysis_result is None:
+                    self.refresh()
+                    self._schedule_analysis_refresh(force=True)
             return
         if cache_key != current_key:
+            if self._explicit_analysis_pending and self._explicit_analysis_workbook_pending:
+                self._start_historical_workbook_load(
+                    self._selected_experiment_excel_path or ""
+                )
             return
         self._legacy_comparison_cache_key = cache_key
         self._legacy_comparison_cache = dict(comparison)
@@ -5553,20 +5968,87 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._historical_start_timestamp = float(start_timestamp)
         self._historical_table = table
         self._historical_source.ready(table)
+        if self._explicit_analysis_pending and self._explicit_analysis_workbook_pending:
+            self._explicit_analysis_workbook_pending = False
+            self._explicit_analysis_workbook_error = ""
+            # Any preview completed before the workbook arrived used incomplete
+            # inputs. The refresh below schedules a new preview with this table.
+            self._explicit_analysis_result = None
         self._set_historical_loading(False)
-        if self.isVisible():
+        if self.isVisible() or self._analysis_enabled:
             self.refresh()
+            self._refresh_compare_chart()
+            if self._explicit_analysis_pending:
+                self._schedule_analysis_refresh(force=True)
 
     def _historical_workbook_failed(self, generation: int, _cache_key: tuple[Any, ...], error: str) -> None:
         if generation != self._historical_load_generation:
             return
         logger.warning(f"读取实验 Excel 失败：{error}")
+        if self._explicit_analysis_pending and self._explicit_analysis_workbook_pending:
+            self._explicit_analysis_workbook_pending = False
+            self._explicit_analysis_workbook_error = str(error)
         self._set_historical_loading(True, "加载失败", "fault")
         self._historical_source.failed(str(_cache_key[0]), error)
+        if self._explicit_analysis_pending:
+            self._maybe_complete_explicit_analysis()
+            if self._explicit_analysis_pending and self._explicit_analysis_result is None:
+                self.refresh()
+                self._schedule_analysis_refresh(force=True)
+
+    def select_shared_experiment(self, path: str) -> None:
+        """Select a source mirrored from the weighing/food/water workspace."""
+        if not path:
+            return
+        if path == self.LIVE_EXPERIMENT_KEY:
+            index = self.experiment_time_combo.findData(self.LIVE_EXPERIMENT_KEY)
+            if index < 0:
+                record = self._live_experiment_record()
+                if record is None:
+                    return
+                self.experiment_time_combo.insertItem(1, record[0], record[1])
+                index = self.experiment_time_combo.findData(self.LIVE_EXPERIMENT_KEY)
+        else:
+            try:
+                path = os.path.abspath(str(path))
+            except (OSError, TypeError, ValueError):
+                return
+            index = self.experiment_time_combo.findData(path)
+            if index < 0:
+                if not os.path.isfile(path):
+                    return
+                self.experiment_time_combo.addItem(Path(path).name, path)
+                index = self.experiment_time_combo.count() - 1
+                self.experiment_time_combo.setItemData(
+                    index, path, Qt.ItemDataRole.ToolTipRole
+                )
+        if index >= 0 and self.experiment_time_combo.currentIndex() != index:
+            self.experiment_time_combo.setCurrentIndex(index)
+
+    def _open_experiment_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "打开实验文件",
+            "",
+            "实验数据 (*.xlsx *.db *.sqlite *.sqlite3);;Excel 文件 (*.xlsx);;数据库文件 (*.db *.sqlite *.sqlite3)",
+        )
+        if not path:
+            return
+        previous_index = self.experiment_time_combo.currentIndex()
+        self.select_shared_experiment(path)
+        selected_index = self.experiment_time_combo.findData(os.path.abspath(path))
+        if selected_index >= 0 and selected_index == previous_index:
+            # Reopening the currently selected file should still refresh this page.
+            self._experiment_time_changed(selected_index)
 
     def _experiment_time_changed(self, _index: int) -> None:
         self._reset_compare_viewport()
         selected = str(self.experiment_time_combo.currentData() or "")
+        previous = self._selected_experiment_selection_path or (
+            self.LIVE_EXPERIMENT_KEY if self._live_analysis_mode else ""
+        )
+        if selected != previous:
+            self._reset_analysis_for_source_change()
         if selected == self.LIVE_EXPERIMENT_KEY:
             self._activate_live_analysis()
             return
@@ -5585,18 +6067,23 @@ class DataAnalysisPage(_BaseWorkflowPage):
         elif selected and os.path.isdir(selected):
             self._selected_experiment_db_path = self._matching_monitor_db(selected) or ""
         else:
-            self._selected_experiment_db_path = selected if selected.lower().endswith(".db") else ""
+            self._selected_experiment_db_path = (
+                selected
+                if Path(selected).suffix.lower() in {".db", ".sqlite", ".sqlite3"}
+                else ""
+            )
         self._legacy_comparison_cache_key = None
         self._legacy_comparison_cache = {}
         self._historical_latest_rows = {}
         self._historical_start_timestamp = 0.0
-        if self._selected_experiment_excel_path:
+        if self._selected_experiment_excel_path and self._analysis_enabled:
             self._start_historical_workbook_load(self._selected_experiment_excel_path)
         else:
             self._cancel_historical_workbook_loads()
             self._set_historical_loading(False)
             self._historical_table = None
             self._historical_source.clear()
+        self._update_analysis_action_state()
         self._update_live_analysis_status()
         self.refresh()
     def _enhance_bio_card(self) -> None:
@@ -5635,15 +6122,19 @@ class DataAnalysisPage(_BaseWorkflowPage):
         chip = QLabel(title); chip.setProperty("chip", True); chip.setProperty("tone", tone); top.addWidget(chip)
         metric = QComboBox(); metric.addItems(metrics); metric.currentIndexChanged.connect(self._compare_source_changed); top.addWidget(metric, 1)
         box.addLayout(top)
-        hint = QLabel("可多选通道；同一坐标轴使用相近色系区分")
+        hint = QLabel("可多选通道；选中的通道会同时显示在图表中")
         hint.setProperty("hint", True); box.addWidget(hint)
         buttons_layout = QHBoxLayout(); buttons_layout.setSpacing(6)
         buttons: list[QPushButton] = []
+        channel_group = QButtonGroup(card)
+        channel_group.setExclusive(False)
         for channel in range(1, 9):
             button = QPushButton(f"CH{channel:02d}"); button.setCheckable(True)
+            button.setObjectName("analysisChannelButton")
             button.blockSignals(True)
             button.setChecked(channel in target)
             button.blockSignals(False)
+            channel_group.addButton(button, channel)
             button.toggled.connect(lambda checked, value=channel, selected=target, btns=buttons: self._set_compare_channel(selected, btns, value, checked))
             buttons.append(button); buttons_layout.addWidget(button)
         buttons_layout.addStretch(1); box.addLayout(buttons_layout)
@@ -5656,12 +6147,14 @@ class DataAnalysisPage(_BaseWorkflowPage):
 
     def _compare_source_changed(self, _index: int = -1) -> None:
         self._reset_compare_viewport()
-        self._refresh_compare_chart()
+        side = "left" if self.sender() is self.left_metric else "right"
+        self._refresh_compare_chart(side)
 
     def _compare_viewport_changed(self, start: float, end: float) -> None:
         start = max(0.0, min(1.0, float(start)))
         end = max(start, min(1.0, float(end)))
         self._compare_viewport = None if start <= 0.000001 and end >= 0.999999 else (start, end)
+        self._compare_refresh_sides = {"left", "right"}
         self._schedule_analysis_refresh(force=True)
 
     def _relayout_trajectory_comparison(self) -> None:
@@ -6272,7 +6765,8 @@ class DataAnalysisPage(_BaseWorkflowPage):
         else:
             target.discard(int(channel))
         self._reset_compare_viewport()
-        self._refresh_compare_chart()
+        side = "left" if target is self._left_channels else "right"
+        self._refresh_compare_chart(side)
 
     def _select_channel(self, channel: int) -> None:
         self.selected_channel = channel
@@ -6427,6 +6921,119 @@ class DataAnalysisPage(_BaseWorkflowPage):
     def _metric_values(self, channels: set[int], metric_index: int) -> list[float]:
         return [value for _timestamp, value in self._metric_series(channels, metric_index)]
 
+    def _historical_table_metric_series(
+        self,
+        channels: set[int],
+        metric_index: int,
+        preview_limit: Optional[int] = None,
+        time_range: Optional[tuple[float, float]] = None,
+    ) -> list[tuple[str, list[tuple[str, float]]]]:
+        """Read selected metrics from the disk-backed import of a workbook."""
+        table = getattr(self, "_historical_table", None)
+        table_path = getattr(self, "_historical_table_path", None) or getattr(table, "db_path", None)
+        headers = list(
+            getattr(self, "_historical_table_headers", ())
+            or getattr(table, "headers", ())
+            or ()
+        )
+        if not table_path or not headers or metric_index < 0 or metric_index >= len(COMPARE_METRIC_DEFINITIONS):
+            return []
+        if not os.path.isfile(str(table_path)):
+            return []
+
+        def normalize(value: Any) -> str:
+            return re.sub(r"[\s_()（）\[\]【】]+", "", str(value or "")).casefold()
+
+        header_indexes: dict[str, int] = {}
+        for index, header in enumerate(headers):
+            normalized = normalize(header)
+            if normalized and normalized not in header_indexes:
+                header_indexes[normalized] = index
+
+        def find_column(index: int) -> Optional[int]:
+            candidates = COMPARE_METRIC_DEFINITIONS[index][1]
+            for candidate in candidates:
+                found = header_indexes.get(normalize(candidate))
+                if found is not None:
+                    return found
+            return None
+
+        value_column = find_column(metric_index)
+        vo2_column = find_column(7) if metric_index in {9, 10} else None
+        vco2_column = find_column(8) if metric_index in {9, 10} else None
+        if value_column is None and not (metric_index in {9, 10} and vo2_column is not None and vco2_column is not None):
+            return []
+
+        time_column = next(
+            (header_indexes[normalize(alias)] for alias in (
+                "获取时间", "采样时间", "检测时间", "轮次结束时间", "轮次开始时间",
+                "datetime", "timestamp", "time",
+            ) if normalize(alias) in header_indexes),
+            None,
+        )
+        def as_liters_per_minute(values: list[float], column_index: int) -> list[float]:
+            unit = headers[column_index].casefold()
+            if "ml/hr" in unit or "ml/h" in unit or "毫升/小时" in headers[column_index]:
+                return [value / 60000.0 for value in values]
+            if "ml/min" in unit or "毫升/分钟" in headers[column_index]:
+                return [value / 1000.0 for value in values]
+            return values
+
+        series_by_channel: list[tuple[str, list[tuple[str, float]]]] = []
+        uri = Path(str(table_path)).as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
+                for channel in sorted(channels):
+                    query = (
+                        "SELECT sample_time, payload FROM history_rows WHERE channel=? "
+                        "ORDER BY COALESCE(sample_time, 0), id"
+                    )
+                    series: list[tuple[str, float]] = []
+                    for row_index, (sample_time, payload_text) in enumerate(connection.execute(query, (channel,)), 1):
+                        interrupted = getattr(self, "_interrupted", None)
+                        if row_index % 1000 == 0 and callable(interrupted) and interrupted():
+                            return []
+                        try:
+                            payload = json.loads(payload_text)
+                        except (TypeError, ValueError):
+                            continue
+                        raw_time = sample_time
+                        if raw_time is None and time_column is not None:
+                            raw_time = payload.get(str(time_column))
+                        plot_time = _plot_time_value(raw_time)
+                        if time_range is not None and (
+                            plot_time is None or not (time_range[0] <= plot_time <= time_range[1])
+                        ):
+                            continue
+
+                        if value_column is not None:
+                            values = _numbers(payload.get(str(value_column)))
+                            if metric_index in {7, 8}:
+                                values = [
+                                    _metabolic_rate_to_ml_hr(value, headers[value_column])
+                                    for value in values
+                                ]
+                        else:
+                            vo2_values = as_liters_per_minute(_numbers(payload.get(str(vo2_column))), int(vo2_column))
+                            vco2_values = as_liters_per_minute(_numbers(payload.get(str(vco2_column))), int(vco2_column))
+                            values = []
+                            for vo2, vco2 in zip(vo2_values, vco2_values):
+                                if metric_index == 9:
+                                    if vo2 != 0:
+                                        values.append(vco2 / vo2)
+                                else:
+                                    values.append(60.0 * (3.941 * vo2 + 1.106 * vco2))
+                        for value in values:
+                            if math.isfinite(float(value)):
+                                series.append((str(plot_time if plot_time is not None else row_index), float(value)))
+                    if series:
+                        if preview_limit is not None:
+                            series = extrema_preview(series, preview_limit)
+                        series_by_channel.append((f"CH{channel:02d}", series))
+        except (OSError, sqlite3.Error, ValueError):
+            return []
+        return series_by_channel
+
     def _metric_channel_series(
         self,
         channels: set[int],
@@ -6435,8 +7042,8 @@ class DataAnalysisPage(_BaseWorkflowPage):
         time_range: Optional[tuple[float, float]] = None,
     ) -> list[tuple[str, list[tuple[str, float]]]]:
         """Return every persisted value grouped by channel, without a time cap."""
-        legacy_keys = ("weight", "food", "temperature", "oxygen", "co2")
-        if 0 <= metric_index < len(legacy_keys):
+        legacy_keys = {0: "weight", 1: "food", 3: "temperature", 4: "oxygen", 5: "co2"}
+        if metric_index in legacy_keys:
             excel_origin, excel_series = self._legacy_comparison_series()
             if self._selected_experiment_excel_path and excel_series:
                 key = legacy_keys[metric_index]
@@ -6461,19 +7068,27 @@ class DataAnalysisPage(_BaseWorkflowPage):
                     return series_by_channel
             if self._selected_experiment_excel_path:
                 return []
-        context = _provider_value(self._context_provider)
-        db_path = context.get("experiment_db_path")
-        if not db_path or not os.path.isfile(str(db_path)):
+        # Historical workbooks do not necessarily contain the processed water
+        # total. Do not read the unrelated current database as a substitute.
+        if self._selected_experiment_excel_path and metric_index == 2:
             return []
         if metric_index < 0 or metric_index >= len(COMPARE_METRIC_DEFINITIONS):
             return []
+        context = _provider_value(self._context_provider)
+        db_path = context.get("experiment_db_path")
+        if not db_path or not os.path.isfile(str(db_path)):
+            return self._historical_table_metric_series(channels, metric_index, preview_limit, time_range)
         _label, metric_candidates = COMPARE_METRIC_DEFINITIONS[metric_index]
         channel_series: list[tuple[str, list[tuple[str, float]]]] = []
         try:
             with closing(sqlite3.connect(str(db_path))) as connection:
                 selected = sorted(channels)
-                if metric_index in {0, 1} and has_weight_preprocessing(connection):
-                    module, value_column = ("WM", "filtered_weight") if metric_index == 0 else ("DWM", "cumulative_amount")
+                if metric_index in {0, 1, 2} and has_weight_preprocessing(connection):
+                    module, value_column = {
+                        0: ("WM", "filtered_weight"),
+                        1: ("DWM", "cumulative_amount"),
+                        2: ("EM", "cumulative_amount"),
+                    }[metric_index]
                     for channel in selected:
                         query = f'SELECT sample_ts,{value_column} FROM {SAMPLE_TABLE} WHERE cage=? AND module=?'
                         params = [channel, module]
@@ -6500,10 +7115,10 @@ class DataAnalysisPage(_BaseWorkflowPage):
                         # and VCO2 fields are both present.  This keeps the UI
                         # formula-backed without fabricating values from raw
                         # concentration percentages.
-                        if metric_index not in {8, 9}:
+                        if metric_index not in {9, 10}:
                             continue
-                        vo2_column = next((lower[name.lower()] for name in COMPARE_METRIC_DEFINITIONS[6][1] if name.lower() in lower), None)
-                        vco2_column = next((lower[name.lower()] for name in COMPARE_METRIC_DEFINITIONS[7][1] if name.lower() in lower), None)
+                        vo2_column = next((lower[name.lower()] for name in COMPARE_METRIC_DEFINITIONS[7][1] if name.lower() in lower), None)
+                        vco2_column = next((lower[name.lower()] for name in COMPARE_METRIC_DEFINITIONS[8][1] if name.lower() in lower), None)
                         if vo2_column is None or vco2_column is None:
                             continue
                         quoted_vo2 = '"' + vo2_column.replace('"', '""') + '"'
@@ -6535,7 +7150,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
                                 if plot_time is None or not (time_range[0] <= plot_time <= time_range[1]):
                                     continue
                             for vo2, vco2 in zip(vo2_values, vco2_values):
-                                if metric_index == 8:
+                                if metric_index == 9:
                                     if vo2 == 0:
                                         continue
                                     value = vco2 / vo2
@@ -6575,25 +7190,33 @@ class DataAnalysisPage(_BaseWorkflowPage):
                         ):
                             continue
                         for value in _numbers(raw_value):
-                            if metric_index in {6, 7}:
-                                value *= 60.0 if column.casefold().endswith("_ml_min") else L_MIN_TO_ML_HR
+                            if metric_index in {7, 8}:
+                                value = _metabolic_rate_to_ml_hr(value, column)
                             series.append((str(raw_time if raw_time is not None else row_index), value))
                     if series:
                         if preview_limit is not None:
                             series = extrema_preview(series, preview_limit)
                         channel_series.append((f"CH{channel:02d}", series))
         except (OSError, sqlite3.Error, ValueError):
-            return []
+            channel_series = []
+        if self._selected_experiment_excel_path:
+            found_channels = {int(label[-2:]) for label, _series in channel_series if label[-2:].isdigit()}
+            historical_series = self._historical_table_metric_series(channels - found_channels, metric_index, preview_limit, time_range)
+            channel_series.extend(historical_series)
         return channel_series
 
     def _metric_series(self, channels: set[int], metric_index: int) -> list[tuple[str, float]]:
         """Flatten all selected channel series for compatibility/export helpers."""
         return [point for _channel, series in self._metric_channel_series(channels, metric_index) for point in series]
 
-    def _refresh_compare_chart(self) -> None:
+    def _refresh_compare_chart(self, side: Optional[str] = None) -> None:
         if not hasattr(self, "_analysis_worker"):
             return
-        self._schedule_analysis_refresh()
+        if side in {"left", "right"}:
+            self._compare_refresh_sides = {side}
+        else:
+            self._compare_refresh_sides = {"left", "right"}
+        self._schedule_analysis_refresh(force=True)
 
     def _display_compare_chart(self, left, right) -> None:
         self._compare_left_channel_series = left
@@ -6656,7 +7279,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
             return
         try:
             self._render_chart_svg(self.compare_canvas, file_path, f"{left_metric} vs {right_metric}")
-            self.compare_export_status.setText(f"已导出对比曲线 SVG：{file_path}")
+            self.compare_export_status.setText(f"已导出图表 SVG：{file_path}")
         except (OSError, RuntimeError) as error:
             self.compare_export_status.setText(f"对比曲线 SVG 导出失败：{error}")
     def _start_animation(self) -> None:
@@ -6770,6 +7393,60 @@ class DataAnalysisPage(_BaseWorkflowPage):
 
     def _analysis_request(self) -> tuple[tuple[Any, ...], dict[str, Any]]:
         context = dict(_provider_value(self._context_provider))
+        trend_page = None
+        if callable(self._trend_source_provider):
+            try:
+                trend_page = self._trend_source_provider()
+            except Exception:
+                trend_page = None
+        trend_result = getattr(trend_page, "result", None)
+        trend_start = trend_end = None
+        trend_source_identity = ""
+        selected_source = (
+            self._live_snapshot_source_db_path
+            if self._live_analysis_mode and self._live_snapshot_source_db_path
+            else self._selected_experiment_excel_path
+            or self._selected_experiment_db_path
+            or context.get("experiment_db_path")
+        )
+        if selected_source:
+            try:
+                selected_path = os.path.normcase(os.path.abspath(str(selected_source)))
+                if str(selected_source).lower().endswith(".db"):
+                    database_path = Path(selected_path)
+                    trend_source_identity = os.path.normcase(
+                        str(database_path.parent.parent / database_path.parent.name)
+                    )
+                else:
+                    trend_source_identity = selected_path
+            except (OSError, ValueError):
+                trend_source_identity = str(selected_source)
+        if trend_result is not None:
+            result_source = str(getattr(trend_result, "source", "") or "")
+            if selected_source:
+                try:
+                    selected_path = os.path.normcase(os.path.abspath(selected_source))
+                    result_path = os.path.normcase(os.path.abspath(result_source))
+                    matches = selected_path == result_path
+                    if not matches and str(selected_source).lower().endswith(".db"):
+                        database_path = Path(selected_path)
+                        matches = Path(result_source).stem.casefold() in {
+                            database_path.parent.name.casefold(),
+                            database_path.parent.parent.name.casefold(),
+                        }
+                except (OSError, ValueError):
+                    matches = False
+                if not matches:
+                    trend_result = None
+            else:
+                trend_result = None
+            if trend_result is not None:
+                try:
+                    _channels, trend_start, trend_end = trend_page._filters()
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    bounds = getattr(trend_result, "bounds", (None, None))
+                    if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
+                        trend_start, trend_end = bounds
         module = next(iter(self._trajectory_modules), "3d")
         export_path = self._selected_trajectory_export_path
         viewport = self._compare_viewport
@@ -6789,11 +7466,61 @@ class DataAnalysisPage(_BaseWorkflowPage):
                 if path.is_file()
             )
         live_window_key = int(time.time() // 5) if self._live_analysis_mode else None
+        historical_table = self._historical_table
+        historical_table_path = getattr(historical_table, "db_path", "") if historical_table is not None else ""
+        historical_table_headers = tuple(getattr(historical_table, "headers", ()) or ()) if historical_table is not None else ()
+        historical_table_signature = self._analysis_file_signature(historical_table_path)
+        db_signature = self._analysis_file_signature(context.get("experiment_db_path"))
+        excel_signature = self._analysis_file_signature(self._selected_experiment_excel_path)
+        processed_result_key = (
+            id(trend_result), trend_source_identity, trend_start, trend_end
+        ) if trend_result is not None else None
+
+        def axis_cache_key(metric_index: int, channels: Iterable[int]) -> tuple[Any, ...]:
+            return (
+                db_signature,
+                excel_signature,
+                historical_table_signature,
+                self._legacy_comparison_cache_key,
+                live_window_key,
+                viewport,
+                int(metric_index),
+                tuple(sorted(int(channel) for channel in channels)),
+                processed_result_key if int(metric_index) in PROCESSED_ANALYSIS_METRICS else None,
+            )
+
+        axis_keys = {
+            "left": axis_cache_key(self.left_metric.currentIndex(), self._left_channels),
+            "right": axis_cache_key(self.right_metric.currentIndex(), self._right_channels),
+        }
+        refresh_sides = self._compare_refresh_sides
+        if refresh_sides is None:
+            active_worker = self._analysis_worker
+            if active_worker is not None:
+                refresh_sides = set(active_worker.request.get("compare_refresh_sides", ("left", "right")))
+            else:
+                refresh_sides = set(self._compare_last_refresh_sides)
+        else:
+            refresh_sides = set(refresh_sides)
+        if refresh_sides == {"left"} and self._compare_axis_cache_keys.get("right") != axis_keys["right"]:
+            refresh_sides = {"left", "right"}
+        elif refresh_sides == {"right"} and self._compare_axis_cache_keys.get("left") != axis_keys["left"]:
+            refresh_sides = {"left", "right"}
+        cached_left = (
+            [(label, list(series)) for label, series in self._compare_left_channel_series]
+            if "left" not in refresh_sides and self._compare_axis_cache_keys.get("left") == axis_keys["left"]
+            else []
+        )
+        cached_right = (
+            [(label, list(series)) for label, series in self._compare_right_channel_series]
+            if "right" not in refresh_sides and self._compare_axis_cache_keys.get("right") == axis_keys["right"]
+            else []
+        )
         key = (
-            self._analysis_file_signature(context.get("experiment_db_path")),
-            self._analysis_file_signature(self._selected_experiment_excel_path),
+            db_signature,
+            excel_signature,
             csv_signature,
-            self._legacy_comparison_cache_key,
+            (self._legacy_comparison_cache_key, historical_table_signature),
             live_window_key,
             module,
             tuple(sorted(self._trajectory_channels)),
@@ -6802,6 +7529,11 @@ class DataAnalysisPage(_BaseWorkflowPage):
             tuple(sorted(self._right_channels)),
             self.left_metric.currentIndex(),
             self.right_metric.currentIndex(),
+            tuple(sorted(refresh_sides)),
+            id(trend_result) if trend_result is not None else None,
+            trend_source_identity,
+            trend_start,
+            trend_end,
             viewport,
             self._configured_behavior_categories(self.selected_channel),
         )
@@ -6816,12 +7548,21 @@ class DataAnalysisPage(_BaseWorkflowPage):
             "excel_path": self._selected_experiment_excel_path,
             "comparison_origin": self._historical_start_timestamp,
             "comparison_cache": self._legacy_comparison_cache,
+            "historical_table_path": historical_table_path,
+            "historical_table_headers": historical_table_headers,
             "left_channels": tuple(self._left_channels),
             "right_channels": tuple(self._right_channels),
             "left_metric": self.left_metric.currentIndex(),
             "right_metric": self.right_metric.currentIndex(),
             "left_metric_label": self.left_metric.currentText(),
             "right_metric_label": self.right_metric.currentText(),
+            "compare_refresh_sides": tuple(sorted(refresh_sides)),
+            "compare_axis_keys": axis_keys,
+            "cached_left_series": cached_left,
+            "cached_right_series": cached_right,
+            "trend_result": trend_result,
+            "trend_start": trend_start,
+            "trend_end": trend_end,
             "compare_full_x_range": full_x_range,
             "compare_viewport": viewport,
             "behavior_categories": self._configured_behavior_categories(self.selected_channel),
@@ -6829,14 +7570,30 @@ class DataAnalysisPage(_BaseWorkflowPage):
         return key, request
 
     def _schedule_analysis_refresh(self, force: bool = False) -> None:
-        if self._background_stopping:
+        if not self._analysis_enabled or self._background_stopping:
             return
-        if not self.isVisible() or not hasattr(self, "right_metric") or not hasattr(self, "trajectory_compare_plots"):
+        if self._explicit_analysis_pending and self._explicit_analysis_workbook_pending:
+            return
+        if self._live_analysis_mode and not (
+            self._live_snapshot_db_path and os.path.isfile(self._live_snapshot_db_path)
+        ):
+            return
+        if not hasattr(self, "right_metric") or not hasattr(self, "trajectory_compare_plots"):
             return
         key, request = self._analysis_request()
         previous = self._analysis_requested_key
         self._analysis_requested_key = key
-        if self._analysis_worker is not None or key == self._analysis_completed_key:
+        if self._analysis_worker is not None:
+            if force and self._analysis_worker.key != key:
+                self._analysis_force_pending = True
+                pending_sides = set(request.get("compare_refresh_sides", ("left", "right")))
+                pending_sides.update(
+                    self._analysis_worker.request.get("compare_refresh_sides", ("left", "right"))
+                )
+                self._compare_refresh_sides = pending_sides
+                self._analysis_worker.requestInterruption()
+            return
+        if key == self._analysis_completed_key:
             return
         if not force and previous is not None and key[4:] == previous[4:] and time.monotonic() < self._analysis_next_allowed_at:
             return
@@ -6846,7 +7603,12 @@ class DataAnalysisPage(_BaseWorkflowPage):
         worker.loaded.connect(self._analysis_preview_loaded)
         worker.failed.connect(self._analysis_preview_failed)
         worker.finished.connect(self._analysis_worker_finished)
+        self._compare_last_refresh_sides = set(request.get("compare_refresh_sides", ("left", "right")))
+        self._compare_refresh_sides = None
         worker.start()
+        if self._live_analysis_mode:
+            self.live_analysis_status_label.setText("实时分析：正在处理最新数据…")
+            self._set_historical_loading(True, "正在更新实时数据…")
 
     def _analysis_worker_finished(self) -> None:
         worker = self.sender()
@@ -6857,12 +7619,22 @@ class DataAnalysisPage(_BaseWorkflowPage):
         if self._analysis_worker is worker:
             self._analysis_worker = None
         worker.deleteLater()
+        if self._explicit_analysis_pending:
+            current_key, _request = self._analysis_request()
+            if self._analysis_completed_key is not None and current_key == self._analysis_completed_key:
+                success = self._analysis_result_success is True
+                detail = "数据分析已完成。" if success else (
+                    self._analysis_result_error or "数据分析未完成，请查看页面提示。"
+                )
+                self._finish_explicit_analysis(success, detail)
+                return
+        force_pending = self._analysis_force_pending
+        self._analysis_force_pending = False
         if (
             not self._background_stopping
-            and self._refresh_timer.isActive()
             and self._analysis_requested_key != self._analysis_completed_key
         ):
-            self._schedule_analysis_refresh()
+            self._schedule_analysis_refresh(force=force_pending)
 
     def _analysis_preview_failed(self, key: tuple[Any, ...], error: str) -> None:
         if self._background_stopping:
@@ -6870,17 +7642,32 @@ class DataAnalysisPage(_BaseWorkflowPage):
         if key != self._analysis_requested_key:
             return
         self._analysis_completed_key = key
+        self._analysis_result_success = False
+        self._analysis_result_error = f"数据分析失败：{error}"
         logger.warning("数据分析预览加载失败：{}", error)
         self.compare_export_status.setText(f"数据加载失败：{error}")
+        if self._explicit_analysis_pending:
+            status = (
+                "数据分析失败，等待实验文件读取…"
+                if self._explicit_analysis_workbook_pending
+                else "数据分析失败，正在结束任务…"
+            )
+            self._set_historical_loading(True, status, "fault")
+        elif self._live_analysis_mode:
+            self._set_historical_loading(False)
+            self._update_live_analysis_status()
 
     def _analysis_preview_loaded(self, key: tuple[Any, ...], payload: Mapping[str, Any]) -> None:
         if self._background_stopping:
             return
         requested = self._analysis_requested_key
-        if requested is None or (key != requested and key[4:] != requested[4:]):
+        if requested is None or key != requested:
             return
         self._analysis_completed_key = key
+        self._analysis_result_success = True
+        self._analysis_result_error = ""
         self._analysis_full_x_range = payload.get("compare_full_x_range")
+        self._compare_axis_cache_keys = dict(payload.get("compare_axis_keys", {}))
         left, right = payload["compare"]
         self._display_compare_chart(left, right)
         module = next(iter(self._trajectory_modules), "3d")
@@ -6896,6 +7683,17 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self.metric_labels["main_behavior"].setText(payload["behavior"])
         activity = payload["activity"]
         self.metric_labels["heat"].setText(f"{activity:.2f}" if activity is not None else UNKNOWN)
+        if self._explicit_analysis_pending:
+            status = (
+                "图表已更新，正在读取实验文件…"
+                if self._explicit_analysis_workbook_pending
+                else "分析结果已生成，正在结束任务…"
+            )
+            self._set_historical_loading(True, status)
+        else:
+            self._set_historical_loading(False)
+            if self._live_analysis_mode:
+                self._update_live_analysis_status()
 
     def refresh(self) -> None:
         if self._live_analysis_mode:
@@ -6931,6 +7729,7 @@ class _AnalysisWorkContext:
     _minute_distance = DataAnalysisPage._minute_distance
     _sleep_states = DataAnalysisPage._sleep_states
     _dwell_cells = staticmethod(DataAnalysisPage._dwell_cells)
+    _historical_table_metric_series = DataAnalysisPage._historical_table_metric_series
     _metric_channel_series = DataAnalysisPage._metric_channel_series
 
     def __init__(self, request: Mapping[str, Any], interrupted: Callable[[], bool]):
@@ -6944,6 +7743,8 @@ class _AnalysisWorkContext:
         self._trajectory_selection_user_set = bool(request["trajectory_selection_user_set"])
         self._selected_trajectory_export_path = request["trajectory_export_path"]
         self._selected_experiment_excel_path = request["excel_path"]
+        self._historical_table_path = request.get("historical_table_path")
+        self._historical_table_headers = tuple(request.get("historical_table_headers", ()))
         self.selected_channel = int(request["bio_channel"])
         self._trajectory_records_cache: dict[int, list[dict[str, Any]]] = {}
         self._analysis_time_range: tuple[float, float] | None = None
@@ -7026,16 +7827,33 @@ class _AnalysisPreviewLoader(QThread):
                         time_range = _live_analysis_time_range()
             context._analysis_time_range = time_range
             preview_limit = 20000 if time_range is not None else 3000
-            left = context._metric_channel_series(
-                set(self.request["left_channels"]), int(self.request["left_metric"]),
-                preview_limit, time_range,
-            )
+            refresh_sides = set(self.request.get("compare_refresh_sides", ("left", "right")))
+
+            def comparison_side(side: str) -> list[tuple[str, list[tuple[str, float]]]]:
+                if side not in refresh_sides:
+                    return self.request.get(f"cached_{side}_series", [])
+                metric_index = int(self.request[f"{side}_metric"])
+                channels = set(self.request[f"{side}_channels"])
+                processed = _processed_analysis_channel_series(
+                    self.request.get("trend_result"),
+                    metric_index,
+                    channels,
+                    self.request.get("trend_start"),
+                    self.request.get("trend_end"),
+                    preview_limit,
+                    time_range,
+                    self.isInterruptionRequested,
+                )
+                if processed is not None:
+                    return processed
+                return context._metric_channel_series(
+                    channels, metric_index, preview_limit, time_range
+                )
+
+            left = comparison_side("left")
             if self.isInterruptionRequested():
                 return
-            right = context._metric_channel_series(
-                set(self.request["right_channels"]), int(self.request["right_metric"]),
-                preview_limit, time_range,
-            )
+            right = comparison_side("right")
             compare = (left, right)
             if self.isInterruptionRequested():
                 return
@@ -7069,7 +7887,7 @@ class _AnalysisPreviewLoader(QThread):
                 if context._live_analysis_mode:
                     live_temperature = context._metric_channel_series(
                         set(self.request["trajectory_channels"]),
-                        2,
+                        3,
                         3000,
                         time_range,
                     )
@@ -7141,6 +7959,7 @@ class _AnalysisPreviewLoader(QThread):
             )
             self.loaded.emit(self.key, {
                 "compare": compare,
+                "compare_axis_keys": self.request.get("compare_axis_keys", {}),
                 "compare_full_x_range": compare_full_x_range,
                 "series": series,
                 "sleep_multiplier": sleep_multiplier,
@@ -7194,7 +8013,7 @@ class _AnalysisCsvExporter(QThread):
             os.replace(temporary_path, destination)
             temporary_path = ""
             self.completed.emit(f"已导出全部{self.title}：{destination}")
-        except (OSError, ValueError, csv.Error, sqlite3.Error) as error:
+        except (OSError, ValueError, csv.Error, sqlite3.Error, InterruptedError) as error:
             if not self.isInterruptionRequested():
                 self.completed.emit(f"{self.title}导出失败：{error}")
         finally:
@@ -7205,14 +8024,26 @@ class _AnalysisCsvExporter(QThread):
                     pass
 
     def _write_comparison(self, context: _AnalysisWorkContext, writer: Any) -> int:
-        left = context._metric_channel_series(
-            set(self.request["left_channels"]), int(self.request["left_metric"])
-        )
+        def metric_series(side: str) -> list[tuple[str, list[tuple[str, float]]]]:
+            metric_index = int(self.request[f"{side}_metric"])
+            channels = set(self.request[f"{side}_channels"])
+            processed = _processed_analysis_channel_series(
+                self.request.get("trend_result"),
+                metric_index,
+                channels,
+                self.request.get("trend_start"),
+                self.request.get("trend_end"),
+                cancel=self.isInterruptionRequested,
+                aggregate=False,
+            )
+            if processed is not None:
+                return processed
+            return context._metric_channel_series(channels, metric_index)
+
+        left = metric_series("left")
         if self.isInterruptionRequested():
             return 0
-        right = context._metric_channel_series(
-            set(self.request["right_channels"]), int(self.request["right_metric"])
-        )
+        right = metric_series("right")
         left_rows = chain.from_iterable(
             ((channel, timestamp, value) for timestamp, value in series)
             for channel, series in left

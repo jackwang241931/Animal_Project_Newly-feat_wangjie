@@ -14,7 +14,7 @@ from PyQt6.QtGui import QFont
 from PyQt6 import QtCore
 from PyQt6.QtCore import QEvent, QTimer, QObject, QThread, pyqtSignal
 from PyQt6.QtGui import QAction
-from PyQt6.QtWidgets import QMessageBox, QVBoxLayout, QToolBar, QTabWidget, QDialog, QMenu, QMenuBar, QWidget, \
+from PyQt6.QtWidgets import QMessageBox, QVBoxLayout, QHBoxLayout, QToolBar, QTabWidget, QDialog, QMenu, QMenuBar, QWidget, \
     QApplication, QAbstractSpinBox, QCheckBox, QComboBox, QDial, QFileDialog, QProgressDialog, QRadioButton, QSlider
 from loguru import logger
 
@@ -39,6 +39,7 @@ from public.component.workflow_pages import (
     MachineVisionPage,
 )
 from public.component.workflow_shell import WorkflowShell, resolve_legacy_workflow_step
+from public.component.weighing_analysis import AnalysisSidebar, WeighingAnalysisPage
 from public.component.historical_monitor_data import HistoricalMonitorSource
 from public.component.dialog.custom.calibration_detail_Dialog import CalibrationDialog
 from public.component.dialog.custom.loading_dialog_seconds import AnimatedLoadingDialog
@@ -804,6 +805,10 @@ class MainWindow_Index(ThemedWindow):
         if analysis_page is not None and not analysis_page.shutdown_background_tasks(timeout_ms):
             logger.error("历史数据加载线程未能在退出前结束")
             success = False
+        weighing_page = getattr(self, "weighing_analysis_page", None)
+        if weighing_page is not None and not weighing_page.shutdown_background_tasks(timeout_ms):
+            logger.error("称重分析后台任务未能在退出前结束")
+            success = False
         # The module-level queue reader is shared by the workflow page.
         if not stop_main_window_queue_thread(timeout_ms=timeout_ms):
             success = False
@@ -1419,6 +1424,10 @@ class MainWindow_Index(ThemedWindow):
         )
 
     def _init_workflow_shell(self):
+        self._consumption_analysis_running = False
+        self._consumption_analysis_started_at = 0.0
+        self._data_analysis_running = False
+        self._pending_shared_experiment_path = None
         self.health_store = HealthStore(policy=self._build_health_policy())
         self.health_store.set_expected_components(
             {
@@ -1434,8 +1443,267 @@ class MainWindow_Index(ThemedWindow):
         self.workflow_shell = WorkflowShell(self)
         self.workflow_shell.workflow_requested.connect(self.navigate_workflow_step)
         self.workflow_shell.alert_requested.connect(self.show_system_status_alerts)
-        self.content_layout.insertWidget(0, self.workflow_shell)
+        # Keep the sidebar beside the workflow and page column so it starts at
+        # the same top edge as the workflow banner and spans the page height.
+        self.content_layout.removeWidget(self.tab_widget)
+        self.analysis_body = QWidget(self)
+        body_layout = QHBoxLayout(self.analysis_body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(8)
+        self.analysis_sidebar = AnalysisSidebar(self.analysis_body)
+        self.analysis_sidebar.requested.connect(self.show_weighing_analysis_page)
+        self.analysis_sidebar.workflow_requested.connect(self.navigate_workflow_step)
+        body_layout.addWidget(self.analysis_sidebar)
+        self.analysis_content = QWidget(self.analysis_body)
+        content_column = QVBoxLayout(self.analysis_content)
+        content_column.setContentsMargins(0, 0, 0, 0)
+        content_column.setSpacing(6)
+        content_column.addWidget(self.workflow_shell)
+        content_column.addWidget(self.tab_widget, 1)
+        body_layout.addWidget(self.analysis_content, 1)
+        self.content_layout.addWidget(self.analysis_body, 1)
+        self.tab_widget.currentChanged.connect(self._sync_analysis_sidebar)
         self._refresh_global_workflow_status()
+
+    def _sync_analysis_sidebar(self, _index=None):
+        page = getattr(self, "weighing_analysis_page", None)
+        kind = page.kind if page is not None and self.tab_widget.currentWidget() is page else None
+        step = getattr(self.workflow_shell, "_active_step", 1)
+        self.analysis_sidebar.set_active_step(step, kind)
+
+    def _ensure_weighing_analysis_page(self):
+        page = getattr(self, "weighing_analysis_page", None)
+        if page is None:
+            page = WeighingAnalysisPage(context_provider=self._system_status_context, parent=self)
+            self.weighing_analysis_page = page
+            page.set_analysis_sources_locked(
+                self._consumption_analysis_running or self._data_analysis_running
+            )
+        return page
+
+    def _connect_analysis_experiment_pickers(self):
+        weighing_page = getattr(self, "weighing_analysis_page", None)
+        data_page = getattr(self, "data_analysis_page", None)
+        if weighing_page is not None and getattr(self, "_bound_weighing_picker", None) is not weighing_page:
+            weighing_page.source.currentIndexChanged.connect(
+                self._weighing_experiment_picker_changed
+            )
+            self._bound_weighing_picker = weighing_page
+        if weighing_page is not None and getattr(self, "_bound_weighing_analysis_action", None) is not weighing_page:
+            weighing_page.analysis_requested.connect(self._start_consumption_analysis)
+            weighing_page.analysis_completed.connect(self._finish_consumption_analysis)
+            self._bound_weighing_analysis_action = weighing_page
+        if data_page is not None and getattr(self, "_bound_data_picker", None) is not data_page:
+            data_page.experiment_time_combo.currentIndexChanged.connect(
+                self._data_experiment_picker_changed
+            )
+            self._bound_data_picker = data_page
+        if data_page is not None and getattr(self, "_bound_data_analysis_action", None) is not data_page:
+            data_page.analysis_requested.connect(self._start_data_analysis)
+            data_page.analysis_completed.connect(self._finish_data_analysis)
+            self._bound_data_analysis_action = data_page
+
+    def _data_picker_source_path(self, data_page):
+        selected = str(data_page.experiment_time_combo.currentData() or "")
+        if not selected:
+            return None
+        if selected == data_page.LIVE_EXPERIMENT_KEY:
+            return data_page._live_source_database_path()
+        if os.path.isdir(selected):
+            database = data_page._selected_experiment_db_path
+            return os.path.abspath(str(database)) if database and os.path.isfile(database) else None
+        if os.path.isfile(selected) and os.path.splitext(selected)[1].lower() in {
+            ".xlsx", ".db", ".sqlite", ".sqlite3",
+        }:
+            return os.path.abspath(selected)
+        return None
+
+    def _weighing_experiment_picker_changed(self, _index=-1):
+        if getattr(self, "_analysis_experiment_syncing", False):
+            return
+        weighing_page = getattr(self, "weighing_analysis_page", None)
+        if weighing_page is None:
+            return
+        selected = str(weighing_page.source.currentData() or "")
+        if selected == weighing_page.LIVE_SOURCE_KEY:
+            data_page = getattr(self, "data_analysis_page", None)
+            live_selection = "__LIVE_EXPERIMENT__"
+            if data_page is None:
+                self._pending_shared_experiment_path = live_selection
+                return
+            self._analysis_experiment_syncing = True
+            try:
+                data_page.select_shared_experiment(data_page.LIVE_EXPERIMENT_KEY)
+            finally:
+                self._analysis_experiment_syncing = False
+            return
+        source = selected
+        if not source:
+            return
+        source = os.path.abspath(source)
+        data_page = getattr(self, "data_analysis_page", None)
+        if data_page is None:
+            self._pending_shared_experiment_path = source
+        self._analysis_experiment_syncing = True
+        try:
+            if data_page is not None:
+                live_source = data_page._live_source_database_path()
+                if live_source and os.path.normcase(os.path.abspath(live_source)) == os.path.normcase(source):
+                    target = data_page.LIVE_EXPERIMENT_KEY
+                else:
+                    target = source
+                data_page.select_shared_experiment(target)
+        finally:
+            self._analysis_experiment_syncing = False
+        weighing_page.select_experiment_source(source)
+
+    def _data_experiment_picker_changed(self, _index=-1):
+        if getattr(self, "_analysis_experiment_syncing", False):
+            return
+        data_page = getattr(self, "data_analysis_page", None)
+        if data_page is None:
+            return
+        selected = str(data_page.experiment_time_combo.currentData() or "")
+        live_selected = selected == data_page.LIVE_EXPERIMENT_KEY
+        source = None if live_selected else self._data_picker_source_path(data_page)
+        if not live_selected and not source:
+            return
+        weighing_page = self._ensure_weighing_analysis_page()
+        self._connect_analysis_experiment_pickers()
+        self._analysis_experiment_syncing = True
+        try:
+            if live_selected:
+                weighing_page.select_live_source()
+            else:
+                weighing_page.select_experiment_source(source)
+        finally:
+            self._analysis_experiment_syncing = False
+
+    def _sync_analysis_experiment_selection(self):
+        self._connect_analysis_experiment_pickers()
+        weighing_page = getattr(self, "weighing_analysis_page", None)
+        data_page = getattr(self, "data_analysis_page", None)
+        if data_page is None:
+            return
+        selected = str(data_page.experiment_time_combo.currentData() or "")
+        if selected == data_page.LIVE_EXPERIMENT_KEY:
+            if weighing_page is not None and not weighing_page.is_live_mode():
+                self._data_experiment_picker_changed()
+            return
+        if selected:
+            self._data_experiment_picker_changed()
+        elif weighing_page is not None and weighing_page.source.currentData():
+            self._weighing_experiment_picker_changed()
+
+    def _ensure_data_analysis_page(self):
+        page = self._cached_workflow_page("data_analysis_page")
+        if page is None:
+            page = DataAnalysisPage(
+                historical_source=self._history_data_source(),
+                context_provider=self._system_status_context,
+                health_source=self._system_health_view,
+                trend_source_provider=lambda: getattr(self, "weighing_analysis_page", None),
+                parent=self.tab_widget,
+            )
+            self.data_analysis_page = page
+            page.set_analysis_sources_locked(
+                self._consumption_analysis_running or self._data_analysis_running
+            )
+            current = self.tab_widget.currentWidget()
+            self.tab_widget.addTab(page, "")
+            self.tab_widget.tabBar().hide()
+            if current is not None and current is not page:
+                self.tab_widget.setCurrentWidget(current)
+        self._connect_analysis_experiment_pickers()
+        pending_source = getattr(self, "_pending_shared_experiment_path", None)
+        if pending_source:
+            self._analysis_experiment_syncing = True
+            try:
+                page.select_shared_experiment(pending_source)
+            finally:
+                self._analysis_experiment_syncing = False
+            self._pending_shared_experiment_path = None
+        return page
+
+    def _start_consumption_analysis(self):
+        if self._consumption_analysis_running:
+            return
+        weighing_page = self._ensure_weighing_analysis_page()
+        self._connect_analysis_experiment_pickers()
+        live_mode = weighing_page.is_live_mode()
+        source = weighing_page.analysis_source_path()
+        if not source or not os.path.isfile(source):
+            if live_mode:
+                weighing_page.status.setText(
+                    "实时模式已选中；当前实验数据库尚未就绪，准备好后将自动分析。"
+                )
+            else:
+                QMessageBox.information(self, "开始分析", "请先选择或打开一个有效的实验文件。")
+            return
+
+        if not live_mode:
+            self._weighing_experiment_picker_changed()
+        self._consumption_analysis_running = True
+        self._consumption_analysis_started_at = time.monotonic()
+        weighing_page.set_analysis_busy(True)
+        self._update_analysis_source_locks()
+        if not weighing_page.start_analysis():
+            self._finish_consumption_analysis(False, "称重、饮食、饮水分析未能启动。")
+
+    def _finish_consumption_analysis(self, success=True, detail=""):
+        if not self._consumption_analysis_running:
+            return
+        min_indicator_ms = 800
+        elapsed_ms = int((time.monotonic() - self._consumption_analysis_started_at) * 1000)
+        QTimer.singleShot(max(0, min_indicator_ms - elapsed_ms), self._complete_consumption_analysis)
+
+    def _complete_consumption_analysis(self):
+        if not self._consumption_analysis_running:
+            return
+        self._consumption_analysis_running = False
+        weighing_page = getattr(self, "weighing_analysis_page", None)
+        if weighing_page is not None:
+            weighing_page.set_analysis_busy(False)
+        self._update_analysis_source_locks()
+
+    def _start_data_analysis(self):
+        if self._data_analysis_running:
+            return
+        data_page = self._ensure_data_analysis_page()
+        self._connect_analysis_experiment_pickers()
+        self._data_analysis_picker_changed_for_start(data_page)
+        self._data_analysis_running = True
+        self._update_analysis_source_locks()
+        if not data_page.start_analysis():
+            self._data_analysis_running = False
+            self._update_analysis_source_locks()
+            return
+
+    def _data_analysis_picker_changed_for_start(self, data_page):
+        if data_page._live_analysis_mode:
+            return
+        self._data_experiment_picker_changed()
+
+    def _finish_data_analysis(self, _success=True, _detail=""):
+        self._data_analysis_running = False
+        self._update_analysis_source_locks()
+
+    def _update_analysis_source_locks(self):
+        locked = self._consumption_analysis_running or self._data_analysis_running
+        weighing_page = getattr(self, "weighing_analysis_page", None)
+        data_page = getattr(self, "data_analysis_page", None)
+        if weighing_page is not None:
+            weighing_page.set_analysis_sources_locked(locked)
+        if data_page is not None:
+            data_page.set_analysis_sources_locked(locked)
+
+    def show_weighing_analysis_page(self, kind):
+        self._workflow_initial_route_pending = False
+        page = self._ensure_weighing_analysis_page()
+        page.set_kind(kind)
+        self._show_workflow_page(page, 4)
+        self.analysis_sidebar.set_active_step(4, kind)
+        self._sync_analysis_experiment_selection()
 
     def sync_workflow_step_for_legacy_menu(self, menu_id):
         """Keep a legacy menu selection aligned with the persistent shell."""
@@ -1443,6 +1711,7 @@ class MainWindow_Index(ThemedWindow):
         step = resolve_legacy_workflow_step(menu_id=menu_id)
         if step is not None and self.workflow_shell is not None:
             self.workflow_shell.set_active_step(step)
+            self.analysis_sidebar.set_active_step(step)
 
     def sync_workflow_step_for_legacy_module(self, module):
         """Keep a specific legacy module aligned with P2--P6.
@@ -1460,6 +1729,7 @@ class MainWindow_Index(ThemedWindow):
         )
         if step is not None and self.workflow_shell is not None:
             self.workflow_shell.set_active_step(step)
+            self.analysis_sidebar.set_active_step(step)
         if step is not None and step != 1:
             # A legacy module will replace the tab content below.  Do not keep
             # a pointer to an about-to-be-deleted P1 widget.
@@ -2294,6 +2564,8 @@ class MainWindow_Index(ThemedWindow):
             if widget is not None:
                 widgets_to_remove.append(widget)
         for widget in widgets_to_remove:
+            if getattr(widget, "_keep_alive_when_detached", False):
+                continue
             try:
                 widget.blockSignals(True)
             except RuntimeError:
@@ -2302,6 +2574,11 @@ class MainWindow_Index(ThemedWindow):
             widget = self.tab_widget.widget(0)
             self.tab_widget.removeTab(0)
             if widget is not None:
+                if getattr(widget, "_keep_alive_when_detached", False):
+                    widget.stop_refresh()
+                    widget.hide()
+                    widget.setParent(self)
+                    continue
                 stop_refresh = getattr(widget, "shutdown_background_tasks", None) or getattr(widget, "stop_refresh", None)
                 if callable(stop_refresh):
                     stop_refresh()
@@ -2413,8 +2690,14 @@ class MainWindow_Index(ThemedWindow):
         if self.tab_widget.indexOf(page) < 0:
             self.tab_widget.addTab(page, "")
         self.tab_widget.tabBar().hide()
-        self.tab_widget.setCurrentWidget(page)
         self.workflow_shell.set_active_step(step)
+        kind = (
+            page.kind
+            if page is getattr(self, "weighing_analysis_page", None)
+            else None
+        )
+        self.analysis_sidebar.set_active_step(step, kind)
+        self.tab_widget.setCurrentWidget(page)
         page.show()
         start_refresh = getattr(page, "start_refresh", None)
         if callable(start_refresh):
@@ -2471,16 +2754,9 @@ class MainWindow_Index(ThemedWindow):
         self._show_workflow_page(page, 5)
 
     def show_data_analysis_page(self):
-        page = self._cached_workflow_page("data_analysis_page")
-        if page is None:
-            page = DataAnalysisPage(
-                historical_source=self._history_data_source(),
-                context_provider=self._system_status_context,
-                health_source=self._system_health_view,
-                parent=self.tab_widget,
-            )
-            self.data_analysis_page = page
+        page = self._ensure_data_analysis_page()
         self._show_workflow_page(page, 6)
+        self._sync_analysis_experiment_selection()
 
     def navigate_workflow_step(self, step, allow_pre_run=False):
         # Any explicit navigation wins over the queued startup landing-page
@@ -2531,6 +2807,7 @@ class MainWindow_Index(ThemedWindow):
             )
             return
         self.workflow_shell.set_active_step(int(step))
+        self.analysis_sidebar.set_active_step(int(step))
         # The legacy module navigation destroys tab content.  Do not retain a
         # stale pointer to the P1 widget after it has been deleted.
         self.system_status_page = None

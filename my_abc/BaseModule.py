@@ -130,6 +130,8 @@ class BaseModule(ABC):
 
             # 清理前先断开所有信号
             for widget in widgets_to_remove:
+                if getattr(widget, "_keep_alive_when_detached", False):
+                    continue
                 try:
                     # 递归断开所有子 widget 的信号
                     self._disconnect_all_signals(widget)
@@ -141,7 +143,12 @@ class BaseModule(ABC):
                 widget = self.main_gui.tab_widget.widget(0)
                 self.main_gui.tab_widget.removeTab(0)
                 if widget:
-                    widget.deleteLater()
+                    if getattr(widget, "_keep_alive_when_detached", False):
+                        widget.stop_refresh()
+                        widget.hide()
+                        widget.setParent(self.main_gui)
+                    else:
+                        widget.deleteLater()
 
             # 清空活动模块列表
             self.main_gui.active_module_widgets.clear()

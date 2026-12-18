@@ -7,7 +7,6 @@ hardware is healthy and it does not issue experiment-control commands.
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from public.config_class.global_setting import global_setting
@@ -124,15 +123,24 @@ class WorkflowShell(QFrame):
                 font-size: 16px;
                 font-weight: 700;
             }
+            QFrame#workflowBanner {
+                background: #e4f1ff;
+                border: 1px solid #cfe3f8;
+                border-left: 4px solid #e75b61;
+                border-radius: 12px;
+            }
+            QLabel#workflowBannerTitle {
+                color: #173c60;
+                font-size: 15px;
+                font-weight: 700;
+            }
             QPushButton[workflow="true"] {
                 background: #ffffff;
                 border: 1px solid #d5e6f7;
-                border-radius: 10px;
+                border-radius: 11px;
                 color: #183d61;
-                font-size: 13px;
-                font-weight: 600;
-                min-height: 46px;
-                padding: 5px 10px;
+                min-height: 66px;
+                padding: 4px 9px;
                 text-align: left;
             }
             QPushButton[workflow="true"]:hover {
@@ -140,9 +148,34 @@ class WorkflowShell(QFrame):
                 background: #f7fbff;
             }
             QPushButton[workflowActive="true"] {
-                background: #e8f4ff;
-                border: 1px solid #268ee4;
-                color: #075fae;
+                background: #fff7f7;
+                border: 1px solid #e75b61;
+                color: #173c60;
+            }
+            QLabel[stepNumber="true"] {
+                background: #2788d6;
+                color: #ffffff;
+                border-radius: 11px;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            QLabel[stepNumber="true"][stepActive="true"] { background: #e65359; }
+            QLabel[stepTitle="true"] {
+                color: #193e61;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            QLabel[stepSubtitle="true"] {
+                color: #829bb4;
+                font-size: 11px;
+            }
+            QLabel[stepCurrent="true"] {
+                background: #e65359;
+                color: #ffffff;
+                border-radius: 9px;
+                padding: 2px 6px;
+                font-size: 10px;
+                font-weight: 700;
             }
             QLabel[statusPill="true"] {
                 border-radius: 12px;
@@ -192,26 +225,6 @@ class WorkflowShell(QFrame):
 
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
-        brand = QFrame()
-        brand_layout = QHBoxLayout(brand)
-        brand_layout.setContentsMargins(0, 0, 10, 0)
-        brand_layout.setSpacing(7)
-        logo = QLabel()
-        logo.setPixmap(QPixmap("resource/logo.png").scaled(34, 34, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-        brand_layout.addWidget(logo)
-        brand_text = QVBoxLayout()
-        brand_text.setSpacing(0)
-        brand_name = QLabel("达燊科技")
-        brand_name.setObjectName("workflowTitle")
-        brand_subtitle = QLabel("DASHEN TECH · 动物箱平台")
-        brand_subtitle.setObjectName("sectionHint")
-        brand_text.addWidget(brand_name)
-        brand_text.addWidget(brand_subtitle)
-        brand_layout.addLayout(brand_text)
-        top_row.addWidget(brand)
-        eyebrow = QLabel("核心操作台 · WORKFLOW")
-        eyebrow.setObjectName("workflowEyebrow")
-        top_row.addWidget(eyebrow)
         top_row.addStretch(1)
 
         self.run_state_label = QLabel()
@@ -255,21 +268,62 @@ class WorkflowShell(QFrame):
         self.set_identity(global_setting.get_setting("user_role", "用户"))
         outer.addLayout(top_row)
 
+        banner = QFrame()
+        banner.setObjectName("workflowBanner")
+        banner_layout = QVBoxLayout(banner)
+        banner_layout.setContentsMargins(12, 9, 12, 10)
+        banner_layout.setSpacing(8)
+        banner_heading = QHBoxLayout()
+        eyebrow = QLabel("核心操作台 · WORKFLOW")
+        eyebrow.setObjectName("workflowEyebrow")
+        eyebrow.setStyleSheet("color:#e65359;font-size:11px;font-weight:700;letter-spacing:1px")
+        banner_heading.addWidget(eyebrow)
+        banner_heading.addStretch(1)
+        banner_title = QLabel("实验流程")
+        banner_title.setObjectName("workflowBannerTitle")
+        banner_heading.addWidget(banner_title)
+        banner_layout.addLayout(banner_heading)
+
         navigation = QHBoxLayout()
         navigation.setContentsMargins(0, 0, 0, 0)
         navigation.setSpacing(8)
         for step, title, subtitle in self.STEPS:
-            # The six cards are already ordered; repeating the step number in
-            # each card adds visual noise and consumes the title's left space.
-            button = QPushButton(f"{title}\n{subtitle}")
+            button = QPushButton()
             button.setProperty("workflow", True)
             button.setProperty("workflowActive", False)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setMinimumWidth(132)
+            button.setMinimumWidth(124)
+            button_layout = QHBoxLayout(button)
+            button_layout.setContentsMargins(9, 7, 8, 7)
+            button_layout.setSpacing(9)
+            number = QLabel(str(step))
+            number.setProperty("stepNumber", True)
+            number.setProperty("stepActive", False)
+            number.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            number.setFixedSize(36, 36)
+            button_layout.addWidget(number)
+            text_layout = QVBoxLayout()
+            text_layout.setContentsMargins(0, 0, 0, 0)
+            text_layout.setSpacing(2)
+            title_label = QLabel(title)
+            title_label.setProperty("stepTitle", True)
+            subtitle_label = QLabel(subtitle)
+            subtitle_label.setProperty("stepSubtitle", True)
+            text_layout.addWidget(title_label)
+            text_layout.addWidget(subtitle_label)
+            button_layout.addLayout(text_layout, 1)
+            current = QLabel("当前")
+            current.setProperty("stepCurrent", True)
+            current.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            current.setVisible(False)
+            button_layout.addWidget(current, 0, Qt.AlignmentFlag.AlignTop)
+            button._step_number_label = number
+            button._step_current_label = current
             button.clicked.connect(lambda checked=False, requested=step: self.workflow_requested.emit(requested))
             navigation.addWidget(button, 1)
             self._buttons[step] = button
-        outer.addLayout(navigation)
+        banner_layout.addLayout(navigation)
+        outer.addWidget(banner)
 
     @staticmethod
     def _normalise_state(value: object) -> str:
@@ -287,11 +341,15 @@ class WorkflowShell(QFrame):
     def set_active_step(self, step: int) -> None:
         self._active_step = step
         for item_step, button in self._buttons.items():
-            button.setProperty("workflowActive", item_step == step)
-            style = button.style()
-            style.unpolish(button)
-            style.polish(button)
-            button.update()
+            active = item_step == step
+            button.setProperty("workflowActive", active)
+            button._step_number_label.setProperty("stepActive", active)
+            button._step_current_label.setVisible(active)
+            for widget in (button, button._step_number_label):
+                style = widget.style()
+                style.unpolish(widget)
+                style.polish(widget)
+                widget.update()
 
     def set_experiment_state(self, state: object) -> None:
         key = self._normalise_state(state)
