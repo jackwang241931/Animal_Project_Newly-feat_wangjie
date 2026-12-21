@@ -8,6 +8,7 @@ import time
 from loguru import logger
 
 from public.function.Modbus.Modbus_Type import Modbus_Slave_Ids, Modbus_Slave_Type
+from public.function.weight.intake_processing import load_intake_protocol
 from public.util.time_util import time_util
 
 #logger = logger.bind(category="deep_camera_logger")
@@ -441,6 +442,32 @@ class Modbus_Response_Parents():
         bit_str = "".join(self.int_to_8bit_binary(num_list=num_list))
         value = self.get_signed_int(bit_str)
         return round(value / scale, 2) if scale else value
+
+    def _parse_intake_weight_response(self):
+        """Parse a food/water weight buffer or a legacy single reading."""
+        try:
+            self.parser_variable_byte_response()
+            data = self.response_struct['data']
+            count = self.response_struct['return_bytes_nums']
+            if count == 0x78:
+                value = [self.parse_signed_32bit_value(data[i:i + 4], scale=100)
+                         for i in range(0, count, 4)]
+                if load_intake_protocol()['zero_padded_tail']:
+                    # 报文没有有效点数。按当前固件约定处理包尾补位，保留包内零值。
+                    for index in range(len(value) - 1, -1, -1):
+                        if value[index] != 0.0:
+                            break
+                        value[index] = None
+            elif count in {0x04, 0x05}:
+                value = self.parse_signed_32bit_value(data[:4], scale=100)
+            else:
+                raise ValueError(f"重量响应长度不支持：{count}；需要4/5字节单值或120字节30点")
+            detail = str(value)
+        except (ValueError, TypeError, struct.error) as error:
+            value, detail = None, f"解析失败：{error}"
+        message = f"{self.type.value['name']} 重量测量值(g)：{detail}"
+        logger.info(message)
+        return [{"desc": "重量测量值(g)", "value": value}], message
 
     def ieee754_single_to_float(self,binary_str):
 
@@ -1039,24 +1066,7 @@ class Modbus_Response_DWM(Modbus_Response_Parents):
            """
 
     def parser_function_code_4(self):
-        """Accept legacy single readings and the new 30-point weight buffer."""
-        try:
-            self.parser_variable_byte_response()
-            data = self.response_struct['data']
-            count = self.response_struct['return_bytes_nums']
-            if count == 0x78:
-                value = [self.parse_signed_32bit_value(data[i:i + 4], scale=100)
-                         for i in range(0, count, 4)]
-            elif count in {0x04, 0x05}:
-                value = self.parse_signed_32bit_value(data[:4], scale=100)
-            else:
-                raise ValueError(f"重量响应长度不支持：{count}；需要4/5字节单值或120字节30点")
-            detail = str(value)
-        except (ValueError, TypeError, struct.error) as error:
-            value, detail = None, f"解析失败：{error}"
-        message = f"{self.type.value['name']} 重量测量值(g)：{detail}"
-        logger.info(message)
-        return [{"desc": "重量测量值(g)", "value": value}], message
+        return self._parse_intake_weight_response()
 
     def parser_function_code_5(self):
         function_desc = """
@@ -1292,24 +1302,7 @@ class Modbus_Response_EM(Modbus_Response_Parents):
         """
 
     def parser_function_code_4(self):
-        """Accept legacy single readings and the new 30-point weight buffer."""
-        try:
-            self.parser_variable_byte_response()
-            data = self.response_struct['data']
-            count = self.response_struct['return_bytes_nums']
-            if count == 0x78:
-                value = [self.parse_signed_32bit_value(data[i:i + 4], scale=100)
-                         for i in range(0, count, 4)]
-            elif count in {0x04, 0x05}:
-                value = self.parse_signed_32bit_value(data[:4], scale=100)
-            else:
-                raise ValueError(f"重量响应长度不支持：{count}；需要4/5字节单值或120字节30点")
-            detail = str(value)
-        except (ValueError, TypeError, struct.error) as error:
-            value, detail = None, f"解析失败：{error}"
-        message = f"{self.type.value['name']} 重量测量值(g)：{detail}"
-        logger.info(message)
-        return [{"desc": "重量测量值(g)", "value": value}], message
+        return self._parse_intake_weight_response()
 
     def parser_function_code_5(self):
         function_desc = """

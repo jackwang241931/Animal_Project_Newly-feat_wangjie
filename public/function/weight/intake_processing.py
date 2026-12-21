@@ -27,6 +27,7 @@ def load_intake_protocol(path=None):
         "read_30_points": parser.getboolean(section, "read_30_points", fallback=True),
         "sample_interval_seconds": parser.getfloat(section, "sample_interval_seconds", fallback=1.0),
         "points_order": parser.get(section, "points_order", fallback=parser.get("WEIGHT_PROTOCOL", "points_order", fallback="oldest_first")),
+        "zero_padded_tail": parser.getboolean(section, "zero_padded_tail", fallback=False),
     }
     if not math.isfinite(result["sample_interval_seconds"]) or result["sample_interval_seconds"] <= 0:
         raise ValueError("饮食饮水采样间隔必须大于零")
