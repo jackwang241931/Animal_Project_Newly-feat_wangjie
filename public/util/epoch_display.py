@@ -25,6 +25,7 @@ EPOCH_PREPROCESS_HIDDEN_COLUMNS = {
     "intake_points_order", "intake_started_at", "intake_filter_mode",
     "processed_food_weight", "processed_water_weight", "processed_body_weight",
 }
+M1_HIDDEN_COLUMNS = {"m1_gas_frame", "M1原始气体报文", "m1_flow_target", "M1目标流量(mL/min)"}
 
 
 def visible_epoch_columns(columns):
@@ -32,7 +33,8 @@ def visible_epoch_columns(columns):
     from public.function.weight.weight_preprocessing import DISPLAY_COLUMNS
     aliases = {title: key for key, title in DISPLAY_COLUMNS}
     aliases["称重重量测量值(g)"] = "WM_weight_num"
-    columns = [key for key in columns if aliases.get(key, key) not in EPOCH_PREPROCESS_HIDDEN_COLUMNS]
+    columns = [key for key in columns
+               if key not in M1_HIDDEN_COLUMNS and aliases.get(key, key) not in EPOCH_PREPROCESS_HIDDEN_COLUMNS]
     raw = next((key for key in columns if aliases.get(key, key) == "WM_raw_weight_num"), None)
     measured = next((key for key in columns if aliases.get(key, key) == "WM_weight_num"), None)
     if raw is not None and measured is not None:

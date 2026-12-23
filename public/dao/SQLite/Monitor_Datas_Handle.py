@@ -14,6 +14,7 @@ from public.entity.experiment_setting_entity import Experiment_setting_entity
 from public.function.DataCaculation import Data_Caculation
 from public.function.DataCaculation.Data_Caculation import DataCaculation
 from public.function.Modbus.Modbus_Type import Modbus_Slave_Type, Modbus_Slave_Ids, Others_Tables
+from public.function.Modbus.parallel_m1 import BOARD_KEY, M1_EPOCH_COLUMNS
 from public.function.weight.weight_series_formatter import format_weight_series_for_storage
 from public.function.weight.intake_processing import storage_value
 # 监控数据操作类
@@ -314,6 +315,10 @@ class Monitor_Datas_Handle():
             self._migrate_metabolism_epoch_columns(
                 gids, int(global_setting.get_setting('configer')['mouse_cage']['reference'])
             )
+            if global_setting.get_setting(BOARD_KEY) is not None:
+                for table_name in ("Epoch_data_cage_1", "Epoch_data_all"):
+                    for column_name, description, column_type in M1_EPOCH_COLUMNS:
+                        self._ensure_column_and_meta(table_name, column_name, column_type, description)
 
             # 实例化其他数据项的数据表
             for data_type in Modbus_Slave_Type.Calibrations.value:

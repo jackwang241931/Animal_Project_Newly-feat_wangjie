@@ -26,7 +26,7 @@ from public.function.weight.weight_preprocessing import has_weight_preprocessing
 class DbTransferExcel():
     INVALID_SHEET_CHARS = r'[:\\/*?\[\]]'
     MAX_SHEET_LEN = 31
-    EPOCH_HIDDEN_COLUMNS = {"UGC_CO2_origin_num"}
+    EPOCH_HIDDEN_COLUMNS = {"UGC_CO2_origin_num", "m1_gas_frame"}
     EPOCH_DISPLAY_COLUMN_ORDER = [
         "UGC_flow_num_1",
         "UGC_CO2_num",

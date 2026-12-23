@@ -11,7 +11,10 @@ from blinker import signal, Signal
 from Service.UFC_UGC_ZOS_Service.function.calibration_log import CalibrationLogRecorder
 
 from Service.UFC_UGC_ZOS_Service.function.co2_compensation import Startup_CO2_Air_Calibration
-from Service.UFC_UGC_ZOS_Service.function.o2_compensation import initialize_reference_dry_oxygen_percent
+from Service.UFC_UGC_ZOS_Service.function.o2_compensation import (
+    initialize_reference_dry_oxygen_percent,
+    reload_o2_compensation_config,
+)
 from Service.UFC_UGC_ZOS_Service.function.gas_calibration.Gas_Carlibration import Zero_Carlibration, Range_Carlibration
 from Service.UFC_UGC_ZOS_Service.function.gas_path_system.Gas_path_system import ZOS_gas_path_system, \
     UGC_gas_path_system, UFC_gas_path_system
@@ -25,6 +28,7 @@ from public.entity.MyQThread import MyQThread, MyThread
 from public.entity.enum.Public_Enum import GapSystem_Running_Type
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Timer.ProcederTimer import PeriodicTimer
+from public.function.Modbus.parallel_m1 import BOARD_KEY
 from public.function.promise.AsyPromise import AsyPromise
 from public.util.time_util import time_util
 
@@ -1267,6 +1271,22 @@ class UFC_UGC_ZOS_index(MyQThread):
 
     def start_btn_handle(self):
         self._prepare_new_start()
+        board = global_setting.get_setting(BOARD_KEY)
+        if board is not None:
+            self.UFC_gas_path_system_obj.ufc_gas_path_system_start_thread.parallel_m1_board = board
+
+            def report_unavailable_ufc_status(error):
+                logger.warning(f"UFC初始状态未确认，继续现有启动步骤：{error}")
+
+            return (
+                AsyPromise(self.UFC_gas_state_check_obj.read_start_status)
+                .then(self._remember_ufc_start_status, report_unavailable_ufc_status)
+                .then(lambda _: AsyPromise(self.ZOS_gas_path_system_obj.start))
+                .then(lambda _: AsyPromise(self.UGC_gas_path_system_obj.start))
+                .then(lambda _: AsyPromise(self.UFC_gas_path_system_obj.start))
+                .then(lambda _: AsyPromise(self.finish_start))
+                .catch(lambda error: self._fail_parallel_m1_start(board, error))
+            )
         p = AsyPromise(self.ZOS_gas_path_system_obj.start).then(
             lambda _: AsyPromise(
                 self.UFC_gas_path_system_obj.start,
@@ -1289,6 +1309,12 @@ class UFC_UGC_ZOS_index(MyQThread):
 
         return p
 
+    def _fail_parallel_m1_start(self, board, error):
+        if self._experiment_stop_requested:
+            return AsyPromise.reject_immediately(error)
+        board.close()
+        return self._rollback_failed_calibrated_start(error, "气路启动失败")
+
     def finish_start(self, resolve, reject):
         logger.info(f"结束气路启动{'-' * 100}")
         if self.monitor_start_state_Thread is None:
@@ -1309,6 +1335,8 @@ class UFC_UGC_ZOS_index(MyQThread):
         barrier = global_setting.get_setting("barrier")
         if stop_flag:
             return AsyPromise.reject_immediately("run_btn_handle在启动过程中时遇到停止指令")
+        if global_setting.get_setting(BOARD_KEY) is not None:
+            reload_o2_compensation_config()
         #     让鼠笼内模块开始发送报文
         if barrier is not None and getattr(barrier, "parties", 1) != 4:
             barrier.set_parties(4)
@@ -1343,6 +1371,9 @@ class UFC_UGC_ZOS_index(MyQThread):
         # Mark the user intent first so a concurrently rejected calibration
         # chain is treated as cancellation, not as a second failure rollback.
         self._experiment_stop_requested = True
+        board = global_setting.get_setting(BOARD_KEY)
+        if board is not None:
+            board.cancel()
         # if self.monitor_start_state_Thread is not None:
         #     self.monitor_start_state_Thread.stop()
         #     self.monitor_start_state_Thread.deleteLater()
@@ -1455,6 +1486,12 @@ class UFC_UGC_ZOS_index(MyQThread):
             return self._stop_active_calibrations_then_finish()
 
         module_name, path_system = paths[index]
+        if module_name == "UFC":
+            board = global_setting.get_setting(BOARD_KEY)
+            if board is not None:
+                # ZOS has already switched back. Continue the old pump stop
+                # even if the new board's own shutdown echo is missing.
+                board.close()
         if path_system is None:
             self._record_shutdown_error(module_name, "气路对象不存在")
             return self._stop_gas_paths_then_finish(paths, index + 1)

@@ -34,8 +34,9 @@ from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Monitor_data_storage.DataStorage import store_data_with_result
 from public.function.promise.AsyPromise import AsyPromise
 from public.function.Modbus.response_match import matches_ufc_status_response
+from public.function.Modbus.parallel_m1 import BOARD_KEY, is_parallel_m1
 from public.function.ufc_flow_control import confirmed_flow_setpoints
-from public.util.experiment_module_selection import enabled_cages_for_module
+from public.util.experiment_module_selection import enabled_cages_for_module, selected_cage_ids
 from public.util.number_util import number_util
 from public.util.string_util import String_util
 from public.util.time_util import time_util
@@ -164,6 +165,7 @@ class UFC_gas_path_system_start_thread(MyQThread):
         self.is_stop=False
         # None 表示旧启动流程；步骤0执行后保存 0/1 状态。
         self.startup_status = None
+        self.parallel_m1_board = None
         # 更新主线程状态栏消息信号
         self.update_status_main_signal_gui_update: _PNamespaceSignal = update_status_main_signal_gui_update
         # 发送的数据结构
@@ -337,6 +339,8 @@ class UFC_gas_path_system_start_thread(MyQThread):
         def start_pump(_):
             if self._reject_if_startup_cancelled(reject):
                 return
+            if self.parallel_m1_board is not None:
+                self.parallel_m1_board.prepare()
             AsyPromise(self.gas_and_flow_rate_start).then(resolve).catch(reject)
 
         AsyPromise(self.configure_flow_controllers).then(start_pump).catch(reject)
@@ -405,7 +409,7 @@ class UFC_gas_path_system_start_thread(MyQThread):
                 "UFC 启动-步骤4.气泵已打开，跳过开启指令"
             )
             logger.info("气路启动步骤4跳过：步骤0检测到气泵已打开")
-            AsyPromise(self.wait_flow_config_auto_config).then(
+            AsyPromise(self._start_stabilization, pump_already_on=True).then(
                 lambda result: resolve(result)
             ).catch(lambda error: reject(error))
             return
@@ -432,10 +436,18 @@ class UFC_gas_path_system_start_thread(MyQThread):
         AsyPromise(self.send_thread.Send).then(
             lambda result: self._require_send_success(result, "步骤4 气泵启动")
         ).then(
-            lambda _: AsyPromise(self.wait_flow_config_auto_config)
+            lambda _: AsyPromise(self._start_stabilization, pump_already_on=False)
         ).then(
             lambda result: resolve(result)
         ).catch(lambda e: reject(e))
+
+    def _start_stabilization(self, resolve, reject, pump_already_on):
+        if self._reject_if_startup_cancelled(reject):
+            return
+        if self.parallel_m1_board is not None:
+            self.parallel_m1_board.enable(pump_already_on)
+        self.wait_flow_config_auto_config(resolve, reject)
+
     def wait_flow_config_auto_config(self,resolve, reject):
         """
         UFC-启动 2.1 等待气泵和流量控制器开启  一般60秒
@@ -689,6 +701,11 @@ class UFC_gas_path_system_run_thread(MyQThread):
         # time.sleep(int(global_setting.get_setting('UFC_UGC_ZOS_config')['UFC']['run_time']))
         mouse_cage_index = global_setting.get_setting("cage_number_list_index", None)
         mouse_cages_inc: list = global_setting.get_setting("mouse_cages", None)
+        if is_parallel_m1(mouse_cage_index, mouse_cages_inc):
+            _notify_collection_stage("wait_UFC_run_finish_event", "UFC")
+            _wait_collection_barrier("UFC")
+            time.sleep(float(global_setting.get_setting('UFC_UGC_ZOS_config')['UFC']['run_time_delay']))
+            return
         cage_addr = mouse_cages_inc[mouse_cage_index] - 1 if mouse_cage_index is not None else 8
         self.send_message = {
             'port': port,
@@ -864,7 +881,10 @@ class UFC_gas_path_system(Gas_path_system):
         # global_setting.set_setting("mouse_cages", res['selected_indices'])
         experiment_settings = global_setting.get_setting("experiment_setting",None)
 
-        gids = [group.id for group in experiment_settings.groups] if experiment_settings is not None else []
+        if self.ufc_gas_path_system_start_thread.parallel_m1_board is not None:
+            gids = sorted(selected_cage_ids(experiment_settings))
+        else:
+            gids = [group.id for group in experiment_settings.groups] if experiment_settings is not None else []
         global_setting.set_setting("mouse_cages",gids)
         # global_setting.set_setting("mouse_cages_2byte_str",data)
         global_setting.set_setting("mouse_cages_2byte_str", String_util.array_to_binary_string(gids))
@@ -1080,6 +1100,11 @@ class UGC_gas_path_system_run_thread(MyQThread):
         # 4.循环读取CO2浓度
         mouse_cage_index = global_setting.get_setting("cage_number_list_index", None)
         mouse_cages_inc: list = global_setting.get_setting("mouse_cages", None)
+        if is_parallel_m1(mouse_cage_index, mouse_cages_inc):
+            _notify_collection_stage("wait_UGC_run_finish_event", "UGC")
+            _wait_collection_barrier("UGC")
+            time.sleep(float(global_setting.get_setting('UFC_UGC_ZOS_config')['UGC']['run_time_delay']))
+            return
         cage_addr = mouse_cages_inc[mouse_cage_index] - 1 if mouse_cage_index is not None else 8
         self.send_message = {
             'port': port,
@@ -1174,6 +1199,8 @@ class UGC_gas_path_system(Gas_path_system):
         cages_to_check = []
         if mouse_cages_inc and len(mouse_cages_inc) > 0:
             cages_to_check = [cage - 1 for cage in mouse_cages_inc]
+        if global_setting.get_setting(BOARD_KEY) is not None:
+            cages_to_check = [address for address in cages_to_check if address != 0]
         cages_to_check.append(8)
 
         self.update_status_main_signal_gui_update.send(
@@ -1779,6 +1806,11 @@ class ZOS_gas_path_system_run_thread(MyQThread):
 
         if not mouse_cages_inc or len(mouse_cages_inc) == 0:
             logger.error("ZOS运行失败，未选择实例化实验设置的mouse_cages！")
+            self._finish_batch()
+            return
+
+        if is_parallel_m1(mouse_cage_index, mouse_cages_inc):
+            # The epoch action reads the combined 05-01 frame once for M1.
             self._finish_batch()
             return
 

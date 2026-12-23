@@ -36,6 +36,8 @@ from public.entity.send_message import Send_Message
 from public.function.Modbus.Modbus_Type import Modbus_Slave_Type, Modbus_Slave_Send_Messages_Senior_Data, Others_Tables, Modbus_Slave_Ids
 from public.function.Modbus.New_Mod_Bus import ModbusRTUMasterNew
 from public.function.Modbus.Modbus_Response_Parser import get_module_name
+from public.function.Modbus.parallel_m1 import BOARD_KEY, BOARD_SOURCE, ParallelM1Board
+from Service.UFC_UGC_ZOS_Service.function.o2_compensation import calculate_o2_compensated
 from public.function.cage_control_commands import build_cage_control_command
 from Service.flow_control_service import FlowControlService
 from public.function.ufc_flow_control import control_options, remember_flow_setpoints
@@ -69,6 +71,7 @@ from public.util.experiment_module_selection import (
     channel_module_enabled,
     enabled_cages_for_module,
     gas_module_selection,
+    selected_cage_ids,
 )
 from public.util.custom_data_file_util import custom_data_file_util
 from public.util.number_util import number_util
@@ -327,6 +330,9 @@ def emergency_stop_ufc_pump():
         return 0
 
     _stop_ufc_activity_before_emergency_command()
+    board = global_setting.get_setting(BOARD_KEY)
+    if board is not None:
+        board.close()
     serial_lock = global_setting.get_setting("serial_lock", None)
     if serial_lock is None:
         logger.critical("UFC emergency shutdown failed: serial lock is missing")
@@ -1351,6 +1357,11 @@ def _apply_epoch_carry_forward(payload):
         if not column_name:
             continue
 
+        if payload.get("_parallel_m1") and (
+            column_name.startswith(("UFC_", "UGC_", "ZOS_", "reference_"))
+            or column_name in {"CO2_output_num", "oxygen_consumption_num"}
+        ):
+            continue
         if column_name == "WM_weight_num" and _weight_read_30_points_enabled():
             # 30点模式用真实时间窗和None表达缺失，不能复制上一整包数据。
             continue
@@ -2576,7 +2587,10 @@ class Add_message_thread(MyQThread):
             sync_with_gas = barrier is not None and getattr(barrier, "parties", 1) > 1
             #如果气路 启动了就拿全局下标，否则就 拿自己的内部下标
             # current_mouse_cage_index = global_setting.get_setting("cage_number_list_index", None) if sync_with_gas else self.mouse_cage_index
-            current_mouse_cage_index =copy.deepcopy(self.mouse_cage_index)
+            parallel_m1 = global_setting.get_setting(BOARD_KEY) is not None
+            current_mouse_cage_index = (
+                global_setting.get_setting("cage_number_list_index") if parallel_m1 else self.mouse_cage_index
+            )
             #如果气路还没启动
             # if not sync_with_gas:
             #     global_setting.set_setting("cage_number_list_index", current_mouse_cage_index)
@@ -2676,18 +2690,14 @@ class Add_message_thread(MyQThread):
             #         self.mouse_cage_index = 0
             #         pass
 
-            global_setting.set_setting("cage_number_list_index", current_mouse_cage_index)
-            if self.mouse_cage_index is not None:
-                if self.mouse_cage_index == len(gids) - 1:
-                # 最后一个鼠笼 则下一个为参考气路
+            if not parallel_m1:
+                global_setting.set_setting("cage_number_list_index", current_mouse_cage_index)
+                if self.mouse_cage_index is None:
+                    self.mouse_cage_index = 0
+                elif self.mouse_cage_index == len(gids) - 1:
                     self.mouse_cage_index = None
                 else:
-                    self.mouse_cage_index = self.mouse_cage_index + 1
-                pass
-            else:
-            # 当前为参考气 则下一个为第一个鼠笼
-                self.mouse_cage_index = 0
-                pass
+                    self.mouse_cage_index += 1
             if send_messages:
                 batch_complete_event.wait()
                 # Keep the Event reusable for the next batch.
@@ -3038,6 +3048,26 @@ def _normalize_epoch_query_values(results):
     return normalized
 
 
+def _parallel_m1_dry_oxygen(values, fitted_co2, reference_co2):
+    inputs = (
+        values.get("ZOS_oxygen_partial_pressure"),
+        values.get("ZOS_gas_pressure"),
+        values.get("ZOS_oxygen_num"),
+        values.get("ZOS_oxygen_temperature_2_num"),
+        values.get("ZOS_oxygen_humidity_num"),
+    )
+    if None in inputs or fitted_co2 is None or reference_co2 is None:
+        return None
+    oxygen_partial, pressure, wet_oxygen, temperature, humidity = inputs
+    try:
+        result = float(calculate_o2_compensated(
+            "M1", oxygen_partial, fitted_co2 - reference_co2, pressure, wet_oxygen, temperature, humidity,
+        ))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) and 0 < result <= 100 else None
+
+
 def barrier_action():
     _drain_collection_stage_signals()
     query_end_limit = time.time()
@@ -3057,9 +3087,18 @@ def barrier_action():
     # logger.critical(f"barrier action  run :mouse_cage_index after:{mouse_cage_index}")
     mouse_cage_number = mouse_cages_inc[mouse_cage_index] if mouse_cage_index is not None else int(global_setting.get_setting('configer')['mouse_cage']['reference'])
 
+    board = global_setting.get_setting(BOARD_KEY) if mouse_cage_index is not None and mouse_cage_number == 1 else None
+    barrier = global_setting.get_setting("barrier")
+    m1_reading = board.read() if board is not None and getattr(barrier, "parties", 1) > 1 else None
+    # The combined read belongs to the M1 epoch that issued it.
+    if m1_reading is not None:
+        query_end_limit = time.time()
 
     handle = Monitor_Datas_Handle()  # # 创建数据库操作器
     epoch_query_plan = handle.get_epoch_query_plan(mouse_cage_number)
+    if board is not None:
+        for module in ("UFC", "UGC", "ZOS"):
+            epoch_query_plan.pop(f"{module}_monitor_data_cage_1", None)
     start_time = global_setting.get_setting("start_time_messages_sent_epoch_for_running", time.time())
     actual_end_time = handle.query_epoch_actual_end_time(
         start_time,
@@ -3067,6 +3106,8 @@ def barrier_action():
         table_names=epoch_query_plan,
     )
     end_time = actual_end_time if actual_end_time is not None else start_time
+    if m1_reading is not None:
+        end_time = max(end_time, query_end_limit)
 
     logo_text =f"{time_util.get_format_from_time(time.time())} | 一轮结束|结束时间：{time_util.get_format_from_time(end_time)}|开始时间：{time_util.get_format_from_time(start_time)}|用时：{time_util.format_timedelta(a= datetime.fromtimestamp(end_time),b= datetime.fromtimestamp(start_time),signed=True,zero_pad=True)}|一轮传感器发送报文结束|期间一共发送{ global_setting.get_setting('messages_sent_epoch_for_running', 0)}条报文。"
     logger.warning(logo_text)
@@ -3085,6 +3126,10 @@ def barrier_action():
         table_columns=epoch_query_plan,
     )
     results = _normalize_epoch_query_values(results)
+    if m1_reading is not None:
+        for field, value in m1_reading.values.items():
+            module, column = field.split("_", 1)
+            results[f"{module}_monitor_data_cage_1__{column}"] = value
     weight_window = None
     if _weight_read_30_points_enabled():
         weight_window, weight_window_backlog = _pop_epoch_weight_window(mouse_cage_number)
@@ -3148,7 +3193,7 @@ def barrier_action():
     standard_atmospheric_pressure = float(
         global_setting.get_setting('UFC_UGC_ZOS_config')['PARAM']['standard_atmospheric_pressure'])
 
-    co2_num = co2_origin_num
+    co2_num = co2_origin_num if m1_reading is None else None
     if co2_origin_num is not None and gas_pressure is not None and gas_pressure != 0:
         co2_num = round(co2_origin_num * standard_atmospheric_pressure / gas_pressure, 4)
 
@@ -3159,6 +3204,23 @@ def barrier_action():
             float(co2_num) * 10000
         )
         fitted_co2_num = round(float(fitted_co2_ppm) / 10000, 4)
+
+    reference_data = None
+    adjusted_reference_co2 = None
+    reference_cage = int(global_setting.get_setting('configer')['mouse_cage']['reference'])
+    if mouse_cage_number != reference_cage:
+        reference_data = handle.query_current_one_data(table_name=f"Epoch_data_cage_{reference_cage}")
+        if reference_data is not None:
+            adjusted_reference_co2 = adjust_reference_co2(
+                reference_data.get('UGC_CO2_num'), _reference_co2_subtract_value(),
+            )
+            if adjusted_reference_co2 is not None:
+                adjusted_reference_co2 = round(adjusted_reference_co2, 4)
+
+    if m1_reading is not None:
+        results["ZOS_monitor_data_cage_1__dry_basis_oxygen_num"] = _parallel_m1_dry_oxygen(
+            m1_reading.values, fitted_co2_num, adjusted_reference_co2,
+        )
 
     store_Datas.append({'desc': '拟合后CO2', 'value': fitted_co2_num})
     store_Datas.append({'desc': '补偿前CO2', 'value': co2_origin_num})
@@ -3193,18 +3255,9 @@ def barrier_action():
 
 
 
-    reference_data = None
-    adjusted_reference_co2 = None
     if mouse_cage_number != int(global_setting.get_setting('configer')['mouse_cage']['reference']):
         # 获取参考气轮次的数据：
-        reference_data = handle.query_current_one_data(table_name=f"Epoch_data_cage_{int(global_setting.get_setting('configer')['mouse_cage']['reference'])}")
         if reference_data is not None:
-            adjusted_reference_co2 = adjust_reference_co2(
-                reference_data.get('UGC_CO2_num'),
-                _reference_co2_subtract_value(),
-            )
-            if adjusted_reference_co2 is not None:
-                adjusted_reference_co2 = round(adjusted_reference_co2, 4)
             store_Datas.append(
                 {'desc': 'ufc_参考气流量计测量值(sccm)',
                  'value': reference_data.get(f'UFC_flow_num') if reference_data.get(
@@ -3322,6 +3375,14 @@ def barrier_action():
     return_data_struct['slave_id'] = 0
     return_data_struct['time']=datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
     return_data_struct['function_code'] = 0
+    if board is not None:
+        return_data_struct['_parallel_m1'] = True
+        store_Datas.extend((
+            {'desc': 'M1气体来源', 'value': BOARD_SOURCE},
+            {'desc': 'M1气体采集状态', 'value': m1_reading.status if m1_reading else '等待气路开始运行'},
+            {'desc': 'M1目标流量(mL/min)', 'value': board.target_flow},
+            {'desc': 'M1原始气体报文', 'value': m1_reading.frame if m1_reading else None},
+        ))
     if weight_window is not None:
         assembler = _get_weight_window_assembler()
         return_data_struct['_weight_window_state'] = {
@@ -3353,6 +3414,13 @@ def barrier_action():
     global_setting.set_setting("start_time_messages_sent_epoch_for_running", end_time)
     global_setting.set_setting("messages_sent_epoch_for_running",
                                0)
+    if global_setting.get_setting(BOARD_KEY) is not None and getattr(barrier, "parties", 1) > 1:
+        # Advance while every collector is at the same barrier. UFC must see
+        # the next cage before it decides whether to skip the old M1 read.
+        next_index = 0 if mouse_cage_index is None else mouse_cage_index + 1
+        global_setting.set_setting(
+            "cage_number_list_index", next_index if next_index < len(mouse_cages_inc) else None,
+        )
 
 
 _raw_store_data_with_result = store_data_with_result
@@ -3363,6 +3431,9 @@ def _patch_epoch_store_payload(return_data_struct):
         return return_data_struct
 
     payload = copy.deepcopy(return_data_struct)
+    if payload.get("_parallel_m1"):
+        # V3.7 values have already been normalized and compensated as M1.
+        return _apply_epoch_carry_forward(payload)
     data = payload.get("data")
     if not isinstance(data, list) or len(data) < 8:
         return payload
@@ -3556,6 +3627,23 @@ def start():
         logger.error(message)
         _send_main_window_status("start_experiment_failed", message)
         return
+
+    parallel_config = (global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {}).get("PARALLEL_M1", {})
+    parallel_enabled = str(parallel_config.get("enabled", "false")).strip().lower() in {"true", "1", "yes", "on"}
+    board = None
+    selected = selected_cage_ids(experiment_settings)
+    if gas_enabled and parallel_enabled and 1 in selected and startup_calibration_mode in {"", "none"}:
+        try:
+            board = ParallelM1Board(
+                parallel_config.get("target_flow_ml_min", 2000),
+                lambda message: _send_main_window_status("gap_system_running_state", message),
+            )
+        except (TypeError, ValueError) as error:
+            _send_main_window_status("start_experiment_failed", f"05-01配置无效：{error}")
+            return
+        gids = sorted(selected)
+        global_setting.set_setting("mouse_cages", gids)
+    global_setting.set_setting(BOARD_KEY, board)
 
     # 实验开始时，按实际启用的笼子逐个关闭食槽门驱动电流。
     _queue_food_trough_current_off_commands(
@@ -4007,6 +4095,9 @@ def _force_shutdown_food_trough_current_off():
 
 def stop():
     _cancel_flow_controls("stopping")
+    board = global_setting.get_setting(BOARD_KEY)
+    if board is not None:
+        board.cancel()
     logger.info(f"{'-' * 30}monitor_data_stop{'-' * 30}")
     global lighting_schedule_thread
     monitor_stop_succeeded = True
@@ -4060,6 +4151,8 @@ def stop():
             ufc_ugc_zos_thread.stop()
             ufc_ugc_zos_thread.deleteLater()
             ufc_ugc_zos_thread=None
+        elif board is not None:
+            board.close()
     except Exception as e:
         monitor_stop_succeeded = False
         logger.error(f"关闭实验监测ufc_ugc_zos错误，原因：{e}")
@@ -4188,6 +4281,9 @@ def stop_modbus():
     # queued ordinary gas command is rejected before touching the hardware.
     global_setting.set_setting("ufc_emergency_shutdown_active", True)
     _stop_ufc_activity_before_emergency_command()
+    board = global_setting.get_setting(BOARD_KEY)
+    if board is not None:
+        board.close()
 
     modbus: ModbusRTUMasterNew = global_setting.get_setting("modbus", None)
     if modbus is None:

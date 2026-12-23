@@ -1,0 +1,213 @@
+"""V3.7 gas measurement and control for station 05, channel 01."""
+
+from dataclasses import dataclass, field
+from math import isfinite
+from struct import unpack
+from threading import Event
+
+from loguru import logger
+
+from public.config_class.global_setting import global_setting
+from public.function.Modbus.response_match import matches_ufc_status_response
+
+
+BOARD_KEY = "parallel_m1_board"
+BOARD_SOURCE = "05-01"
+M1_EPOCH_COLUMNS = (
+    ("m1_gas_source", "M1气体来源", " TEXT "),
+    ("m1_gas_status", "M1气体采集状态", " TEXT "),
+    ("m1_flow_target", "M1目标流量(mL/min)", " INTEGER "),
+    ("m1_gas_frame", "M1原始气体报文", " TEXT "),
+)
+
+
+@dataclass(frozen=True)
+class M1Reading:
+    status: str
+    values: dict = field(default_factory=dict)
+    frame: str | None = None
+
+
+def decode_m1_frame(frame, calculate_crc):
+    if len(frame) != 47 or frame[:3] != b"\x05\x04\x2a":
+        raise ValueError("站点、功能码或数据长度错误")
+    if calculate_crc(frame[:-2]) != frame[-2:]:
+        raise ValueError("CRC错误")
+
+    pp_o2, probe_temp, pressure, oxygen, oxygen_status, sht_temp, humidity = unpack(
+        ">IiIIIiI", frame[3:31]
+    )
+    co2_ready = frame[31] == 1
+    co2_ppm = int.from_bytes(frame[39:41], "big")
+    flow, = unpack(">f", frame[41:45])
+    # 原系统区分故障和有效读数。无效字段留空，零流量仍是实测值。
+    temperature_missing = {0, -1, -2147483648, 2147483647}
+    values = {
+        "UFC_flow_num": flow if isfinite(flow) and flow >= 0 else None,
+        "UGC_flow_num_1": int(co2_ready),
+        "UGC_CO2_num": co2_ppm / 10000 if co2_ready else None,
+        "ZOS_oxygen_partial_pressure": pp_o2 / 10 if oxygen_status == 0 and 0 < pp_o2 <= pressure else None,
+        "ZOS_temperature_num": probe_temp / 10 if probe_temp not in temperature_missing else None,
+        # 新板压力为 mbar，现有 M1 补偿和气压计算用 kPa。
+        "ZOS_gas_pressure": pressure / 100 if 0 < pressure < 0x7fffffff else None,
+        "ZOS_oxygen_num": oxygen / 10000 if oxygen_status == 0 and 0 < oxygen <= 1000000 else None,
+        "ZOS_fault_code": oxygen_status,
+        "ZOS_oxygen_temperature_2_num": sht_temp / 10 if sht_temp not in temperature_missing else None,
+        "ZOS_oxygen_humidity_num": humidity / 10 if 0 < humidity <= 1000 else None,
+    }
+    status = "正常" if all(value is not None for value in values.values()) else "部分测量无效"
+    return M1Reading(status, values, frame.hex(" ").upper())
+
+
+def is_parallel_m1(cage_index, cages):
+    return (
+        cage_index is not None
+        and bool(cages)
+        and 0 <= cage_index < len(cages)
+        and cages[cage_index] == 1
+        and global_setting.get_setting(BOARD_KEY) is not None
+    )
+
+
+class ParallelM1Board:
+    def __init__(self, target_flow, report_status):
+        self.target_flow = int(target_flow)
+        if not 0 < self.target_flow <= 2000:
+            raise ValueError("05-01 的启动流量必须在 1～2000 mL/min")
+        self.report_status = report_status
+        self._cancelled = Event()
+        self._prepared = False
+        self._ready = False
+        self._touched = False
+        self._close_attempted = False
+        self._startup_status = "新板尚未启动"
+
+    def cancel(self):
+        self._cancelled.set()
+
+    def _stopping(self):
+        return self._cancelled.is_set() or bool(global_setting.get_setting("ufc_emergency_shutdown_active"))
+
+    def _report(self, message, *, failed=False):
+        log = logger.warning if failed else logger.info
+        log(message)
+        try:
+            self.report_status(message)
+        except Exception:
+            logger.exception("05-01 状态无法发送到界面")
+
+    @staticmethod
+    def _send(modbus, slave, function, payload):
+        data = [f"{byte:02X}" for byte in bytes.fromhex(payload)]
+        response, _, ok, _ = modbus.send_command(
+            slave_id=slave, function_code=function, data_hex_list=data, is_parse_response=False,
+        )
+        return (response or b""), ok, data
+
+    def _write(self, modbus, function, payload, *, shutdown=False):
+        for attempt in range(2):
+            if not shutdown and self._stopping():
+                return False
+            try:
+                response, ok, data = self._send(modbus, "05", function, payload)
+                request = modbus.build_frame("05", function, data)
+                if ok and response and response == request:
+                    return True
+            except Exception:
+                logger.exception("05-01 指令 {} {} 收发异常", function, payload)
+            if attempt == 0:
+                logger.warning("05-01 指令 {} {} 未获得匹配回显，重试一次", function, payload)
+        return False
+
+    def _run_locked(self, operation, *, shutdown=False):
+        modbus = global_setting.get_setting("modbus")
+        lock = global_setting.get_setting("serial_lock")
+        if modbus is None or lock is None or not lock.acquire(timeout=1.0):
+            return False
+        try:
+            if self._stopping() and not shutdown:
+                return False
+            return operation(modbus)
+        except Exception:
+            logger.exception("05-01 操作失败")
+            return False
+        finally:
+            lock.release()
+
+    def _start_failed(self, step):
+        self._startup_status = f"新板启动未确认，需现场重启（{step}）"
+        self._report(self._startup_status, failed=True)
+
+    def prepare(self):
+        """After the legacy reference setpoint and before starting the pump."""
+        def write_setup(modbus):
+            self._touched = True
+            for function, payload in (("05", "01000000"), ("06", "013D0000"),
+                                      ("06", f"0130{self.target_flow:04X}")):
+                if not self._write(modbus, function, payload):
+                    return False
+            self._prepared = True
+            return True
+
+        if not self._run_locked(write_setup) and not self._stopping():
+            self._start_failed("抽笼、旁路或目标流量设置")
+
+    def enable(self, pump_already_on):
+        """Enable the new board after confirming the existing UFC pump is on."""
+        if not self._prepared:
+            return
+
+        def enable_after_pump_check(modbus):
+            if not pump_already_on:
+                response, ok, _ = self._send(modbus, "02", "01", "0000000C")
+                # UFC status: D2 is the pump bit (same field as the old parser).
+                if not (ok and matches_ufc_status_response(response) and response[3] & 0x04):
+                    self._startup_status = "旧UFC气泵开启未确认，05-01未使能"
+                    return None
+            self._ready = self._write(modbus, "05", "0108FF00") and self._write(modbus, "05", "0104FF00")
+            return self._ready
+
+        result = self._run_locked(enable_after_pump_check)
+        if self._stopping():
+            return
+        if result is None:
+            self._report(self._startup_status, failed=True)
+        elif not result:
+            self._start_failed("运行使能或开启闭环")
+        else:
+            self._report(f"05-01 已启动，M1目标流量 {self.target_flow} mL/min")
+
+    def read(self):
+        if not self._ready:
+            return M1Reading(self._startup_status)
+
+        def read_measurements(modbus):
+            frame, ok, _ = self._send(modbus, "05", "04", "01D00015")
+            if not ok:
+                return M1Reading("05-01回包超时或通信错误", frame=frame.hex(" ").upper() or None)
+            try:
+                return decode_m1_frame(frame, modbus.calculate_crc)
+            except ValueError as error:
+                return M1Reading(f"05-01回包无效：{error}", frame=frame.hex(" ").upper() or None)
+
+        return self._run_locked(read_measurements) or M1Reading("05-01采集已取消或串口忙")
+
+    def close(self):
+        """Try the board shutdown once plus one retry across all stop callers."""
+        self.cancel()
+        if not self._touched or self._close_attempted:
+            return
+
+        def write_shutdown(modbus):
+            if self._close_attempted:
+                return None
+            self._close_attempted = True
+            self._ready = False
+            return self._write(modbus, "06", "012BA55A", shutdown=True)
+
+        result = self._run_locked(write_shutdown, shutdown=True)
+        if result is not None:
+            if result:
+                self._report("05-01 已确认关断")
+            else:
+                self._report("新板关断未确认，需现场重启", failed=True)
