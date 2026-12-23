@@ -3414,9 +3414,9 @@ def barrier_action():
     global_setting.set_setting("start_time_messages_sent_epoch_for_running", end_time)
     global_setting.set_setting("messages_sent_epoch_for_running",
                                0)
-    if global_setting.get_setting(BOARD_KEY) is not None and getattr(barrier, "parties", 1) > 1:
-        # Advance while every collector is at the same barrier. UFC must see
-        # the next cage before it decides whether to skip the old M1 read.
+    if global_setting.get_setting(BOARD_KEY) is not None:
+        # Advance after both cage-only batches and synchronized gas batches.
+        # All collectors must see the same index when the next round starts.
         next_index = 0 if mouse_cage_index is None else mouse_cage_index + 1
         global_setting.set_setting(
             "cage_number_list_index", next_index if next_index < len(mouse_cages_inc) else None,

@@ -3,6 +3,7 @@ import multiprocessing
 import os
 import threading
 import time
+from concurrent.futures import CancelledError, TimeoutError
 from typing import Any
 
 from blinker.base import _PNamespaceSignal
@@ -16,8 +17,12 @@ from Service.UFC_UGC_ZOS_Service.function.o2_compensation import (
     reload_o2_compensation_config,
 )
 from Service.UFC_UGC_ZOS_Service.function.gas_calibration.Gas_Carlibration import Zero_Carlibration, Range_Carlibration
-from Service.UFC_UGC_ZOS_Service.function.gas_path_system.Gas_path_system import ZOS_gas_path_system, \
-    UGC_gas_path_system, UFC_gas_path_system
+from Service.UFC_UGC_ZOS_Service.function.gas_path_system.Gas_path_system import (
+    COLLECTION_BARRIER_TIMEOUT_SECONDS,
+    UFC_gas_path_system,
+    UGC_gas_path_system,
+    ZOS_gas_path_system,
+)
 from Service.UFC_UGC_ZOS_Service.function.gas_state_check.Gas_State_Check import UFC_Gas_State_Check
 from Service.UFC_UGC_ZOS_Service.function.startup_air_calibration import Startup_Air_Calibration
 from Service.UFC_UGC_ZOS_Service.function.startup_air_calibration.Startup_O2_Span_Air_Calibration import \
@@ -1335,17 +1340,30 @@ class UFC_UGC_ZOS_index(MyQThread):
         barrier = global_setting.get_setting("barrier")
         if stop_flag:
             return AsyPromise.reject_immediately("run_btn_handle在启动过程中时遇到停止指令")
-        if global_setting.get_setting(BOARD_KEY) is not None:
+        board = global_setting.get_setting(BOARD_KEY)
+        if board is not None:
             reload_o2_compensation_config()
-        #     让鼠笼内模块开始发送报文
-        if barrier is not None and getattr(barrier, "parties", 1) != 4:
-            barrier.set_parties(4)
-        # wait_UFC_UGC_ZOS_start_event = global_setting.get_setting("wait_UFC_UGC_ZOS_start_event")
-        # wait_UFC_UGC_ZOS_start_event.set()
-        # wait_UFC_UGC_ZOS_start_event.clear()  # 重置事件
-        # 每轮运行发送报文数量 赋值0
-        global_setting.set_setting("messages_sent_epoch_for_running", 0)
-        global_setting.set_setting("start_time_messages_sent_epoch_for_running", time.time())
+        if board is not None and barrier is not None and barrier.parties != 4:
+            transition = barrier.set_parties_after_round(4, self._prepare_parallel_gas_round)
+            try:
+                try:
+                    transition.result(timeout=COLLECTION_BARRIER_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    if transition.cancel():
+                        if board.is_stopping():
+                            return AsyPromise.reject_immediately("气路启动已取消")
+                        return self._fail_parallel_m1_start(board, "等待当前鼠笼采集批次结束超时")
+                    # The switch was already being applied when the wait expired.
+                    transition.result()
+            except CancelledError:
+                return AsyPromise.reject_immediately("气路启动已取消")
+        else:
+            if barrier is not None and barrier.parties != 4:
+                barrier.set_parties(4)
+            global_setting.set_setting("messages_sent_epoch_for_running", 0)
+            global_setting.set_setting("start_time_messages_sent_epoch_for_running", time.time())
+        if stop_flag or (board is not None and board.is_stopping()):
+            return AsyPromise.reject_immediately("气路启动已取消")
         if self.zos_start_timer is not None:
             self.zos_start_timer.stop()
         p = AsyPromise(self.UFC_gas_path_system_obj.run).then(
@@ -1360,6 +1378,15 @@ class UFC_UGC_ZOS_index(MyQThread):
         ).catch(lambda e: logger.error(f"{e}"))
 
         return p
+
+    @staticmethod
+    def _prepare_parallel_gas_round():
+        board = global_setting.get_setting(BOARD_KEY)
+        if board is None or board.is_stopping():
+            raise CancelledError("气路启动已取消")
+        global_setting.set_setting("cage_number_list_index", None)
+        global_setting.set_setting("messages_sent_epoch_for_running", 0)
+        global_setting.set_setting("start_time_messages_sent_epoch_for_running", time.time())
 
     # def remove_waitting_ufc_ugc_zos_event(self,resolve,reject):
     #     # 只是第一次执行完才通知鼠笼传感器解除阻塞开始运行 后面的执行不会进入

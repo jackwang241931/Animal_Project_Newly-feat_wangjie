@@ -85,7 +85,7 @@ class ParallelM1Board:
     def cancel(self):
         self._cancelled.set()
 
-    def _stopping(self):
+    def is_stopping(self):
         return self._cancelled.is_set() or bool(global_setting.get_setting("ufc_emergency_shutdown_active"))
 
     def _report(self, message, *, failed=False):
@@ -106,7 +106,7 @@ class ParallelM1Board:
 
     def _write(self, modbus, function, payload, *, shutdown=False):
         for attempt in range(2):
-            if not shutdown and self._stopping():
+            if not shutdown and self.is_stopping():
                 return False
             try:
                 response, ok, data = self._send(modbus, "05", function, payload)
@@ -125,7 +125,7 @@ class ParallelM1Board:
         if modbus is None or lock is None or not lock.acquire(timeout=1.0):
             return False
         try:
-            if self._stopping() and not shutdown:
+            if self.is_stopping() and not shutdown:
                 return False
             return operation(modbus)
         except Exception:
@@ -149,7 +149,7 @@ class ParallelM1Board:
             self._prepared = True
             return True
 
-        if not self._run_locked(write_setup) and not self._stopping():
+        if not self._run_locked(write_setup) and not self.is_stopping():
             self._start_failed("抽笼、旁路或目标流量设置")
 
     def enable(self, pump_already_on):
@@ -168,7 +168,7 @@ class ParallelM1Board:
             return self._ready
 
         result = self._run_locked(enable_after_pump_check)
-        if self._stopping():
+        if self.is_stopping():
             return
         if result is None:
             self._report(self._startup_status, failed=True)

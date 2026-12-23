@@ -1,3 +1,4 @@
+from concurrent.futures import Future
 import threading
 import time
 
@@ -16,6 +17,7 @@ class DynamicBarrier:
         self._generation = 0
         self._generation_results = {}
         self._broken = False
+        self._next_round = None
 
     def _finish_generation(self, succeeded: bool):
         generation = self._generation
@@ -40,6 +42,18 @@ class DynamicBarrier:
             raise threading.BrokenBarrierError(
                 f"barrier action failed: {exc}"
             ) from exc
+        transition = self._next_round
+        self._next_round = None
+        if transition is not None:
+            parties, prepare, completed = transition
+            if completed.set_running_or_notify_cancel():
+                try:
+                    prepare()
+                except Exception as exc:
+                    completed.set_exception(exc)
+                else:
+                    self._parties = parties
+                    completed.set_result(None)
         self._finish_generation(True)
 
     def wait(self, timeout: float = None):
@@ -84,6 +98,17 @@ class DynamicBarrier:
             if self._count >= self._parties:
                 self._run_action_and_finish()
 
+    def set_parties_after_round(self, parties: int, prepare) -> Future:
+        """Finish the current batch before preparing and resizing the next round."""
+        if parties < 1:
+            raise ValueError("parties must be greater than zero")
+        completed = Future()
+        with self._lock:
+            if self._next_round is not None:
+                self._next_round[2].cancel()
+            self._next_round = (parties, prepare, completed)
+        return completed
+
     def reset(self, parties: int = None):
         """Release current waiters as failed and begin a fresh generation."""
         if parties is not None and parties < 1:
@@ -91,6 +116,9 @@ class DynamicBarrier:
         with self._lock:
             if parties is not None:
                 self._parties = parties
+                if self._next_round is not None:
+                    self._next_round[2].cancel()
+                    self._next_round = None
             generation = self._generation
             self._generation_results[generation] = False
             self._generation += 1
