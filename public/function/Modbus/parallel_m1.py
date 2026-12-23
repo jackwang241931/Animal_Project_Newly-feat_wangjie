@@ -77,6 +77,8 @@ class ParallelM1Board:
         self.report_status = report_status
         self._cancelled = Event()
         self._prepared = False
+        self._enable_requested = False
+        self._enable_attempted = False
         self._ready = False
         self._touched = False
         self._close_attempted = False
@@ -154,28 +156,37 @@ class ParallelM1Board:
 
     def enable(self, pump_already_on):
         """Enable the new board after confirming the existing UFC pump is on."""
-        if not self._prepared:
+        if not self._prepared or self._enable_attempted or self.is_stopping():
             return
+        self._enable_requested = True
 
         def enable_after_pump_check(modbus):
+            if self._enable_attempted:
+                return None
             if not pump_already_on:
                 response, ok, _ = self._send(modbus, "02", "01", "0000000C")
                 # UFC status: D2 is the pump bit (same field as the old parser).
                 if not (ok and matches_ufc_status_response(response) and response[3] & 0x04):
-                    self._startup_status = "旧UFC气泵开启未确认，05-01未使能"
-                    return None
+                    self._startup_status = "旧UFC气泵开启未确认，05-01等待后续气泵状态检测"
+                    return "pump_unconfirmed"
+            self._enable_attempted = True
             self._ready = self._write(modbus, "05", "0108FF00") and self._write(modbus, "05", "0104FF00")
-            return self._ready
+            return "enabled" if self._ready else "write_failed"
 
         result = self._run_locked(enable_after_pump_check)
         if self.is_stopping():
             return
-        if result is None:
+        if result == "pump_unconfirmed":
             self._report(self._startup_status, failed=True)
-        elif not result:
+        elif result == "write_failed":
             self._start_failed("运行使能或开启闭环")
-        else:
+        elif result == "enabled":
             self._report(f"05-01 已启动，M1目标流量 {self.target_flow} mL/min")
+
+    def confirm_pump_on(self):
+        """Continue a pending startup when the periodic UFC check reports the pump on."""
+        if self._enable_requested:
+            self.enable(pump_already_on=True)
 
     def read(self):
         if not self._ready:

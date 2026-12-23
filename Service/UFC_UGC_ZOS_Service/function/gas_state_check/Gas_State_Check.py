@@ -7,6 +7,7 @@ from loguru import logger
 
 from Service.UFC_UGC_ZOS_Service.function.Send_Message.Send_Message import Send_Message
 from public.config_class.global_setting import global_setting
+from public.function.Modbus.parallel_m1 import BOARD_KEY
 from public.util.number_util import number_util
 from public.util.time_util import time_util
 
@@ -160,6 +161,10 @@ class UFC_Gas_State_Check(Gas_State_Check):
                 f"{time_util.get_format_from_time(time.time())} |  UFC 状态检测 1.1端口输出状态与程序逻辑不一致|"
                 f"气泵状态：{pump_state}|机器状态：{machine_state}"
             )
+        if pump_state == 1 and data.get('slave_id') == '2' and data.get('function_code') == 1:
+            board = global_setting.get_setting(BOARD_KEY)
+            if board is not None:
+                board.confirm_pump_on()
 
         # 2.读取流量控制器状态，判断所运行的鼠笼的是否正常
         self.send_message = {
