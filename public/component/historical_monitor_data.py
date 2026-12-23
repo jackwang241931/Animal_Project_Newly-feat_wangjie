@@ -12,6 +12,8 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from public.util.epoch_display import SENSOR_STATUS_TITLE, sensor_status_display_value
+
 
 class HistoricalMonitorTable:
     """Disk-backed copy of Excel rows; the original workbook is never edited."""
@@ -46,6 +48,8 @@ class HistoricalMonitorTable:
             indexes = []
             for title in headers:
                 title = str(title)
+                if title == "传感器状态码":
+                    title = SENSOR_STATUS_TITLE
                 occurrences[title] = occurrences.get(title, 0) + 1
                 column_key = (title, occurrences[title])
                 if column_key not in self._columns:
@@ -53,10 +57,12 @@ class HistoricalMonitorTable:
                     self.headers.append(title)
                 indexes.append(self._columns[column_key])
             self._sheet_columns[key] = indexes
-        payload = {
-            str(column): self._value(row[index] if index < len(row) else None)
-            for index, column in enumerate(self._sheet_columns[key])
-        }
+        payload = {}
+        for index, column in enumerate(self._sheet_columns[key]):
+            value = self._value(row[index] if index < len(row) else None)
+            if self.headers[column] == SENSOR_STATUS_TITLE:
+                value = sensor_status_display_value(value)
+            payload[str(column)] = value
         # Exported workbooks normally already have this column. Keep channels
         # identifiable in older files that only encode them in sheet names.
         cage_key = ("鼠笼号", 1)

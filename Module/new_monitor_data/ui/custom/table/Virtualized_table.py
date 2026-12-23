@@ -24,7 +24,7 @@ from public.function.weight.running_wheel import (
     format_running_wheel_distance,
 )
 from public.function.weight.weight_series_formatter import format_weight_series
-from public.util.epoch_display import visible_epoch_columns
+from public.util.epoch_display import SENSOR_STATUS_TITLE, sensor_status_display_value, visible_epoch_columns
 
 
 # CO2 对外展示顺序只作用于监控界面，数据库中的原始列顺序不变。
@@ -34,7 +34,7 @@ CO2_DISPLAY_COLUMN_ORDER = (
     "UGC_air_pressure",
 )
 CO2_DISPLAY_COLUMN_TITLES = {
-    "UGC_flow_num_1": "传感器状态码",
+    "UGC_flow_num_1": SENSOR_STATUS_TITLE,
     "UGC_CO2_num": "气压补偿后CO2",
     "UGC_air_pressure": "对齐后CO2",
 }
@@ -43,25 +43,6 @@ RUNNING_WHEEL_DISPLAY_COLUMN_TITLES = {
     "ENM_running_wheel_num": "当前计量周期内跑轮距离测量值(m)",
 }
 CO2_HIDDEN_COLUMN_KEYS = {"UGC_CO2_origin_num"}
-
-
-def _format_sensor_status_code(value):
-    if value is None:
-        return "None"
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    if isinstance(value, (int, float)):
-        if value == 1:
-            return "1"
-        if value == 0:
-            return "0"
-
-    normalized = str(value).strip().lower()
-    if normalized in {"1", "正常", "ok", "normal", "true"}:
-        return "1"
-    if normalized in {"0", "故障", "错误", "fault", "error", "false"}:
-        return "0"
-    return str(value)
 
 
 def _format_co2_display_value(value):
@@ -198,7 +179,7 @@ class EpochTableModel(QAbstractTableModel):
             except (TypeError, ValueError):
                 pass
         if key == "UGC_flow_num_1":
-            return _format_sensor_status_code(value)
+            return str(sensor_status_display_value(value))
         if key in {"UGC_CO2_num", "UGC_air_pressure"}:
             return _format_co2_display_value(value)
         if ("oxygen" in key or "CO2" in key) and value is not None and not isinstance(value, str):

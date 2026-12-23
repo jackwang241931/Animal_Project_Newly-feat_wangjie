@@ -44,10 +44,10 @@ def decode_m1_frame(frame, calculate_crc):
     temperature_missing = {0, -1, -2147483648, 2147483647}
     values = {
         "UFC_flow_num": flow if isfinite(flow) and flow >= 0 else None,
-        "UGC_flow_num_1": int(co2_ready),
+        "UGC_flow_num_1": "正常" if co2_ready else "故障",
         "UGC_CO2_num": co2_ppm / 10000 if co2_ready else None,
         "ZOS_oxygen_partial_pressure": pp_o2 / 10 if oxygen_status == 0 and 0 < pp_o2 <= pressure else None,
-        "ZOS_temperature_num": probe_temp / 10 if probe_temp not in temperature_missing else None,
+        "ZOS_zos_temperature_num": probe_temp / 10 if probe_temp not in temperature_missing else None,
         # 新板压力为 mbar，现有 M1 补偿和气压计算用 kPa。
         "ZOS_gas_pressure": pressure / 100 if 0 < pressure < 0x7fffffff else None,
         "ZOS_oxygen_num": oxygen / 10000 if oxygen_status == 0 and 0 < oxygen <= 1000000 else None,

@@ -18,6 +18,7 @@ from public.util.epoch_display import (
     EPOCH_DISPLAY_TITLES,
     FLOW_DISPLAY_TITLES,
     flow_display_value,
+    sensor_status_display_value,
 )
 from public.util.consumption import cage_number, cumulative_amount, load_consumption_baselines
 from public.function.weight.weight_preprocessing import has_weight_preprocessing, project_weight_rows, DISPLAY_COLUMNS
@@ -35,7 +36,6 @@ class DbTransferExcel():
     EPOCH_DISPLAY_DESCRIPTIONS = {
         **EPOCH_DISPLAY_TITLES,
         "ENM_running_wheel_num": "当前计量周期内跑轮距离测量值(m)",
-        "UGC_flow_num_1": "传感器状态码",
         "UGC_CO2_num": "气压补偿后CO2",
         "UGC_air_pressure": "对齐后CO2",
     }
@@ -159,28 +159,6 @@ class DbTransferExcel():
                 df[col] = df[col].apply(lambda x: x.hex() if isinstance(x, (bytes, bytearray, memoryview)) else x)
         return df
 
-    @staticmethod
-    def _normalize_sensor_status_code(value):
-        """Convert the UGC sensor state to the public 1=normal, 0=fault code."""
-        try:
-            if pd.isna(value):
-                return value
-        except (TypeError, ValueError):
-            pass
-        if isinstance(value, bool):
-            return int(value)
-        if isinstance(value, (int, float)):
-            if value == 1:
-                return 1
-            if value == 0:
-                return 0
-        normalized = str(value).strip().lower()
-        if normalized in {"1", "正常", "ok", "normal", "true"}:
-            return 1
-        if normalized in {"0", "故障", "错误", "fault", "error", "false"}:
-            return 0
-        return value
-
     def _prepare_epoch_export_frame(self, df: pd.DataFrame, table_name: str,
                                     col_mapping: dict) -> Tuple[pd.DataFrame, dict]:
         """Prepare only user-facing Epoch sheets while retaining raw DB columns."""
@@ -222,9 +200,7 @@ class DbTransferExcel():
                 format_weight_series_for_storage
             )
         if "UGC_flow_num_1" in df.columns:
-            df["UGC_flow_num_1"] = df["UGC_flow_num_1"].map(
-                self._normalize_sensor_status_code
-            )
+            df["UGC_flow_num_1"] = df["UGC_flow_num_1"].map(sensor_status_display_value)
 
         current_columns = list(df.columns)
         target_columns = [

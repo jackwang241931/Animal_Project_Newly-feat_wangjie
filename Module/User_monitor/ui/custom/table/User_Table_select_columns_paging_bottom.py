@@ -17,7 +17,6 @@ from Module.new_monitor_data.ui.custom.table.Table_select_columns_paging_bottom 
 from Module.new_monitor_data.ui.custom.table.Virtualized_table import (
     VirtualizedFrozenTable,
     _format_co2_display_value,
-    _format_sensor_status_code,
     prepare_co2_display_result,
 )
 from public.config.Data_Column import Data_column_list
@@ -27,6 +26,7 @@ from public.function.weight.running_wheel import (
     format_running_wheel_distance,
 )
 from public.function.weight.weight_series_formatter import format_weight_series
+from public.util.epoch_display import sensor_status_display_value
 from theme.ThemeQt6 import ThemedWindow
 
 
@@ -283,7 +283,7 @@ class User_table_select_columns_paging_bottom(ThemedWindow):
                     elif col_key == "WM_weight_num":
                         final_val = format_weight_series(col_val)
                     elif col_key == "UGC_flow_num_1":
-                        final_val = _format_sensor_status_code(col_val)
+                        final_val = str(sensor_status_display_value(col_val))
                     elif col_key in {"UGC_CO2_num", "UGC_air_pressure"}:
                         final_val = _format_co2_display_value(col_val)
                     elif col_val is None:

@@ -8,8 +8,10 @@ from public.util.consumption import cage_number, cumulative_amount
 L_MIN_TO_ML_HR = 60_000.0
 OXYGEN_DIFFERENCE_TITLE = "氧浓度差（pp）"
 OXYGEN_DIFFERENCE_TOOLTIP = "参考气干基氧浓度－样本干基氧浓度；pp 表示百分点。"
+SENSOR_STATUS_TITLE = "传感器状态"
 EPOCH_DISPLAY_TITLES = {
     "oxygen_consumption_num": OXYGEN_DIFFERENCE_TITLE,
+    "UGC_flow_num_1": SENSOR_STATUS_TITLE,
 }
 FLOW_DISPLAY_TITLES = {
     "vo2_consumption": "VO2氧耗量(mL/hr)",
@@ -57,6 +59,16 @@ def flow_display_value(value, source_title=""):
     return number * factor
 
 
+def sensor_status_display_value(value):
+    """Display both legacy UGC codes and stored status text consistently."""
+    normalized = str(value).strip().casefold()
+    if normalized in {"1", "1.0", "正常", "ok", "normal", "true"}:
+        return "正常"
+    if normalized in {"0", "0.0", "故障", "错误", "fault", "error", "false"}:
+        return "故障"
+    return value
+
+
 def prepare_epoch_display(columns, titles, rows, baselines=None, fallback_cage=None, connection=None, table_name=None):
     """Project readable units and baseline-minus-current amounts without changing raw records."""
     columns = list(columns)
@@ -68,6 +80,9 @@ def prepare_epoch_display(columns, titles, rows, baselines=None, fallback_cage=N
     from public.function.weight.weight_preprocessing import project_weight_rows, DISPLAY_COLUMNS
     display_rows = (project_weight_rows(connection, rows, table_name, fallback_cage)
                     if connection is not None else [dict(row) for row in rows])
+    if "UGC_flow_num_1" in columns:
+        for row in display_rows:
+            row["UGC_flow_num_1"] = sensor_status_display_value(row.get("UGC_flow_num_1"))
     if any(row.get("_weight_preprocessed") for row in display_rows):
         for key, title in DISPLAY_COLUMNS:
             if key not in columns:
