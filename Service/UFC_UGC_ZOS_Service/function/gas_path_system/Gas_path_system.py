@@ -34,7 +34,6 @@ from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Monitor_data_storage.DataStorage import store_data_with_result
 from public.function.promise.AsyPromise import AsyPromise
 from public.function.Modbus.response_match import matches_ufc_status_response
-from public.function.Modbus.parallel_m1 import BOARD_KEY, is_parallel_m1
 from public.function.ufc_flow_control import confirmed_flow_setpoints
 from public.util.experiment_module_selection import enabled_cages_for_module, selected_cage_ids
 from public.util.number_util import number_util
@@ -701,11 +700,6 @@ class UFC_gas_path_system_run_thread(MyQThread):
         # time.sleep(int(global_setting.get_setting('UFC_UGC_ZOS_config')['UFC']['run_time']))
         mouse_cage_index = global_setting.get_setting("cage_number_list_index", None)
         mouse_cages_inc: list = global_setting.get_setting("mouse_cages", None)
-        if is_parallel_m1(mouse_cage_index, mouse_cages_inc):
-            _notify_collection_stage("wait_UFC_run_finish_event", "UFC")
-            _wait_collection_barrier("UFC")
-            time.sleep(float(global_setting.get_setting('UFC_UGC_ZOS_config')['UFC']['run_time_delay']))
-            return
         cage_addr = mouse_cages_inc[mouse_cage_index] - 1 if mouse_cage_index is not None else 8
         self.send_message = {
             'port': port,
@@ -719,14 +713,17 @@ class UFC_gas_path_system_run_thread(MyQThread):
         self.send_thread.send_message = self.send_message
         result_data, message = self.send_thread.Send_no_promise()
 
-        result_data['time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
-        result_data['mouse_cage_number'] = mouse_cages_inc[mouse_cage_index] if mouse_cage_index is not None else int(global_setting.get_setting('configer')['mouse_cage']['reference'])
-        logger.error(f"---------------UFC流量值：{result_data}")
-        result = store_data_with_result(result_data, need_result=True, timeout=5)
-        if result and result.success:
-            logger.info(f"数据存储成功，ID: {result.item_id}")
+        if result_data is None:
+            logger.warning("UFC 运行：本轮未取得流量回包")
         else:
-            logger.error(f"数据存储失败: {result.error if result else '未知错误'}")
+            result_data['time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            result_data['mouse_cage_number'] = mouse_cages_inc[mouse_cage_index] if mouse_cage_index is not None else int(global_setting.get_setting('configer')['mouse_cage']['reference'])
+            logger.error(f"---------------UFC流量值：{result_data}")
+            result = store_data_with_result(result_data, need_result=True, timeout=5)
+            if result and result.success:
+                logger.info(f"数据存储成功，ID: {result.item_id}")
+            else:
+                logger.error(f"数据存储失败: {result.error if result else '未知错误'}")
         # 让ugc开始运行
         _notify_collection_stage("wait_UFC_run_finish_event", "UFC")
         logger.debug("barrier_UFC run one batch done ! ")
@@ -1100,11 +1097,6 @@ class UGC_gas_path_system_run_thread(MyQThread):
         # 4.循环读取CO2浓度
         mouse_cage_index = global_setting.get_setting("cage_number_list_index", None)
         mouse_cages_inc: list = global_setting.get_setting("mouse_cages", None)
-        if is_parallel_m1(mouse_cage_index, mouse_cages_inc):
-            _notify_collection_stage("wait_UGC_run_finish_event", "UGC")
-            _wait_collection_barrier("UGC")
-            time.sleep(float(global_setting.get_setting('UFC_UGC_ZOS_config')['UGC']['run_time_delay']))
-            return
         cage_addr = mouse_cages_inc[mouse_cage_index] - 1 if mouse_cage_index is not None else 8
         self.send_message = {
             'port': port,
@@ -1121,14 +1113,17 @@ class UGC_gas_path_system_run_thread(MyQThread):
         result_data, message = self.send_thread.Send_no_promise()
         logger.error(f"ugc:{result_data}")
 
-        result_data['time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
-        result_data['mouse_cage_number'] = mouse_cages_inc[mouse_cage_index] if mouse_cage_index is not None else int(global_setting.get_setting('configer')['mouse_cage']['reference'])
-        result_data = self._replace_zero_ugc_values_with_previous(result_data)
-        result = store_data_with_result(result_data, need_result=True, timeout=5)
-        if result and result.success:
-            logger.info(f"数据存储成功，ID: {result.item_id}")
+        if result_data is None:
+            logger.warning("UGC 运行：本轮未取得 CO₂ 回包")
         else:
-            logger.error(f"数据存储失败: {result.error if result else '未知错误'}")
+            result_data['time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            result_data['mouse_cage_number'] = mouse_cages_inc[mouse_cage_index] if mouse_cage_index is not None else int(global_setting.get_setting('configer')['mouse_cage']['reference'])
+            result_data = self._replace_zero_ugc_values_with_previous(result_data)
+            result = store_data_with_result(result_data, need_result=True, timeout=5)
+            if result and result.success:
+                logger.info(f"数据存储成功，ID: {result.item_id}")
+            else:
+                logger.error(f"数据存储失败: {result.error if result else '未知错误'}")
 
         # 通知zos 运行
         _notify_collection_stage("wait_UGC_run_finish_event", "UGC")
@@ -1199,8 +1194,6 @@ class UGC_gas_path_system(Gas_path_system):
         cages_to_check = []
         if mouse_cages_inc and len(mouse_cages_inc) > 0:
             cages_to_check = [cage - 1 for cage in mouse_cages_inc]
-        if global_setting.get_setting(BOARD_KEY) is not None:
-            cages_to_check = [address for address in cages_to_check if address != 0]
         cages_to_check.append(8)
 
         self.update_status_main_signal_gui_update.send(
@@ -1806,11 +1799,6 @@ class ZOS_gas_path_system_run_thread(MyQThread):
 
         if not mouse_cages_inc or len(mouse_cages_inc) == 0:
             logger.error("ZOS运行失败，未选择实例化实验设置的mouse_cages！")
-            self._finish_batch()
-            return
-
-        if is_parallel_m1(mouse_cage_index, mouse_cages_inc):
-            # The epoch action reads the combined 05-01 frame once for M1.
             self._finish_batch()
             return
 

@@ -18,11 +18,12 @@ from public.function.ufc_flow_control import (
 
 class FlowControlService:
     def __init__(self, exchange, publish, guard, port_provider, config_path, audit_directory, defaults_saved=None,
-                 setpoints_confirmed=None):
+                 setpoints_confirmed=None, m1_target_setter=None):
         self.exchange, self.publish, self.guard, self.port_provider = exchange, publish, guard, port_provider
         self.config_path, self.audit_directory = Path(config_path), Path(audit_directory)
         self.defaults_saved = defaults_saved
         self.setpoints_confirmed = setpoints_confirmed
+        self.m1_target_setter = m1_target_setter
         self.cache = {}
         self._busy = threading.Lock()
         self._generation = 0
@@ -83,7 +84,7 @@ class FlowControlService:
         action = str(request.get("action") or "")
         result = {"request_id": request.get("request_id"), "action": action, "complete": True,
                   "success": False, "message": "", "rows": []}
-        if action not in {"read", "set", "save_defaults", "save_m1_target", "ufc_enable", "pump"}:
+        if action not in {"read", "set", "save_defaults", "save_m1_target", "set_m1_target", "ufc_enable", "pump"}:
             result["message"] = "不支持的流量操作"
             return result
         try:
@@ -98,6 +99,19 @@ class FlowControlService:
             result["port"] = port
             if request.get("port") is not None and request["port"] != port:
                 raise RuntimeError("串口已切换，请重新读取后再操作")
+            if action == "set_m1_target":
+                if not port or self.m1_target_setter is None:
+                    raise RuntimeError("05-01 流量控制未就绪")
+
+                def check_running_target():
+                    self._check(action, generation)
+                    if port != self.port_provider():
+                        raise RuntimeError("串口已切换，05-01 流量设定已取消")
+
+                target = self.m1_target_setter(request.get("value"), check=check_running_target)
+                result.update(success=True, value=target, message=f"05-01 当前目标已确认 {target} mL/min。")
+                self._audit({"action": action, "value": target, "success": True, "request_id": request.get("request_id")})
+                return result
             if action in {"pump", "ufc_enable"}:
                 value = request.get("value")
                 self._request(action, generation, value=value)
@@ -163,6 +177,6 @@ class FlowControlService:
                 result["message"] = f"已完成{count}/{len(channels)}路" + ("，详情见各行结果" if count < len(channels) else "")
         except Exception as error:
             result["success"], result["message"] = False, str(error)
-            if action in {"pump", "ufc_enable", "save_defaults", "save_m1_target"}:
+            if action in {"pump", "ufc_enable", "save_defaults", "save_m1_target", "set_m1_target"}:
                 self._audit({"action": action, "value": request.get("value"), "success": False, "message": str(error)})
         return result

@@ -374,6 +374,9 @@ class UFC_UGC_ZOS_index(MyQThread):
         self._experiment_stop_requested = False
         self._shutdown_errors = []
         global_setting.set_setting("calibration_cancel_requested", False)
+        board = global_setting.get_setting(BOARD_KEY)
+        if board is not None:
+            self.UFC_gas_path_system_obj.ufc_gas_path_system_start_thread.parallel_m1_board = board
         o2_calibration = getattr(self, "Startup_o2_span_air_calibration_obj", None)
         reset_o2_stop = getattr(o2_calibration, "reset_stop", None)
         if callable(reset_o2_stop):
@@ -395,7 +398,7 @@ class UFC_UGC_ZOS_index(MyQThread):
         """先按流程完成调零+调span，再重新启动正常实验气路"""
         self._prepare_new_start()
 
-        return AsyPromise(
+        startup = AsyPromise(
             lambda resolve, reject: self._run_callback_steps(
                 [
                     self.calibration_start,
@@ -408,6 +411,9 @@ class UFC_UGC_ZOS_index(MyQThread):
                 reject,
             )
         )
+        if global_setting.get_setting(BOARD_KEY) is not None:
+            return startup.catch(self._fail_parallel_m1_start)
+        return startup
 
     def start_btn_handle_with_single_calibration(self, calibration):
         """执行选定的单项校准后，再按正常流程启动气路。"""
@@ -417,7 +423,7 @@ class UFC_UGC_ZOS_index(MyQThread):
             if calibration == "zero"
             else self.span_carlibration_obj_calibrate_wrapped
         )
-        return AsyPromise(
+        startup = AsyPromise(
             lambda resolve, reject: self._run_callback_steps(
                 [
                     calibration_handler,
@@ -430,6 +436,9 @@ class UFC_UGC_ZOS_index(MyQThread):
                 reject,
             )
         )
+        if global_setting.get_setting(BOARD_KEY) is not None:
+            return startup.catch(self._fail_parallel_m1_start)
+        return startup
 
     def start_btn_handle_with_air_calibration(self):
         """启动气路，并在进入正常实验前执行 Air 空气校准。"""
@@ -695,6 +704,9 @@ class UFC_UGC_ZOS_index(MyQThread):
         global_setting.set_setting("calibration_cancel_requested", True)
         global_setting.set_setting("is_calibrating", False)
         global_setting.set_setting("current_calibration_type", None)
+        board = global_setting.get_setting(BOARD_KEY)
+        if board is not None:
+            board.close()
 
         message = f"{message_prefix}：{error}"
         logger.error(message)
@@ -1278,8 +1290,6 @@ class UFC_UGC_ZOS_index(MyQThread):
         self._prepare_new_start()
         board = global_setting.get_setting(BOARD_KEY)
         if board is not None:
-            self.UFC_gas_path_system_obj.ufc_gas_path_system_start_thread.parallel_m1_board = board
-
             def report_unavailable_ufc_status(error):
                 logger.warning(f"UFC初始状态未确认，继续现有启动步骤：{error}")
 
@@ -1290,7 +1300,7 @@ class UFC_UGC_ZOS_index(MyQThread):
                 .then(lambda _: AsyPromise(self.UGC_gas_path_system_obj.start))
                 .then(lambda _: AsyPromise(self.UFC_gas_path_system_obj.start))
                 .then(lambda _: AsyPromise(self.finish_start))
-                .catch(lambda error: self._fail_parallel_m1_start(board, error))
+                .catch(self._fail_parallel_m1_start)
             )
         p = AsyPromise(self.ZOS_gas_path_system_obj.start).then(
             lambda _: AsyPromise(
@@ -1314,10 +1324,9 @@ class UFC_UGC_ZOS_index(MyQThread):
 
         return p
 
-    def _fail_parallel_m1_start(self, board, error):
+    def _fail_parallel_m1_start(self, error):
         if self._experiment_stop_requested:
             return AsyPromise.reject_immediately(error)
-        board.close()
         return self._rollback_failed_calibrated_start(error, "气路启动失败")
 
     def finish_start(self, resolve, reject):
@@ -1352,7 +1361,7 @@ class UFC_UGC_ZOS_index(MyQThread):
                     if transition.cancel():
                         if board.is_stopping():
                             return AsyPromise.reject_immediately("气路启动已取消")
-                        return self._fail_parallel_m1_start(board, "等待当前鼠笼采集批次结束超时")
+                        return self._fail_parallel_m1_start("等待当前鼠笼采集批次结束超时")
                     # The switch was already being applied when the wait expired.
                     transition.result()
             except CancelledError:

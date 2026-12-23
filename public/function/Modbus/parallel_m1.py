@@ -1,9 +1,10 @@
 """V3.7 gas measurement and control for station 05, channel 01."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import isfinite
 from struct import unpack
 from threading import Event
+from time import monotonic
 
 from loguru import logger
 
@@ -14,6 +15,7 @@ from public.function.ufc_flow_control import MAX_M1_FLOW, MIN_M1_FLOW, flow_valu
 
 BOARD_KEY = "parallel_m1_board"
 BOARD_SOURCE = "05-01"
+STARTUP_WARMUP_SECONDS = 60.0
 M1_EPOCH_COLUMNS = (
     ("m1_gas_source", "M1气体来源", " TEXT "),
     ("m1_gas_status", "M1气体采集状态", " TEXT "),
@@ -27,6 +29,7 @@ class M1Reading:
     status: str
     values: dict = field(default_factory=dict)
     frame: str | None = None
+    target_flow: int | None = None
 
 
 def decode_m1_frame(frame, calculate_crc):
@@ -60,16 +63,6 @@ def decode_m1_frame(frame, calculate_crc):
     return M1Reading(status, values, frame.hex(" ").upper())
 
 
-def is_parallel_m1(cage_index, cages):
-    return (
-        cage_index is not None
-        and bool(cages)
-        and 0 <= cage_index < len(cages)
-        and cages[cage_index] == 1
-        and global_setting.get_setting(BOARD_KEY) is not None
-    )
-
-
 class ParallelM1Board:
     def __init__(self, target_flow, report_status):
         self.target_flow = flow_value(target_flow, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
@@ -79,6 +72,7 @@ class ParallelM1Board:
         self._enable_requested = False
         self._enable_attempted = False
         self._ready = False
+        self._warmup_until = 0.0
         self._touched = False
         self._close_attempted = False
         self._startup_status = "新板尚未启动"
@@ -169,8 +163,11 @@ class ParallelM1Board:
                     self._startup_status = "旧UFC气泵开启未确认，05-01等待后续气泵状态检测"
                     return "pump_unconfirmed"
             self._enable_attempted = True
-            self._ready = self._write(modbus, "05", "0108FF00") and self._write(modbus, "05", "0104FF00")
-            return "enabled" if self._ready else "write_failed"
+            enabled = self._write(modbus, "05", "0108FF00") and self._write(modbus, "05", "0104FF00")
+            if enabled:
+                self._warmup_until = monotonic() + STARTUP_WARMUP_SECONDS
+            self._ready = enabled
+            return "enabled" if enabled else "write_failed"
 
         result = self._run_locked(enable_after_pump_check)
         if self.is_stopping():
@@ -187,16 +184,36 @@ class ParallelM1Board:
         if self._enable_requested:
             self.enable(pump_already_on=True)
 
+    def set_target_flow(self, value, *, check):
+        target = flow_value(value, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
+        if not self._ready or monotonic() < self._warmup_until:
+            raise RuntimeError("05-01 尚未完成启动或预热，暂不能调流")
+
+        def write_target(modbus):
+            check()
+            if target == self.target_flow:
+                return True
+            if not self._write(modbus, "06", f"0130{target:04X}"):
+                return False
+            self.target_flow = target
+            return True
+
+        if not self._run_locked(write_target):
+            raise RuntimeError("05-01 流量设定未获得确认")
+        return target
+
     def read(self):
         if not self._ready:
             return M1Reading(self._startup_status)
+        if monotonic() < self._warmup_until:
+            return M1Reading("05-01 气路预热中")
 
         def read_measurements(modbus):
             frame, ok, _ = self._send(modbus, "05", "04", "01D00015")
             if not ok:
                 return M1Reading("05-01回包超时或通信错误", frame=frame.hex(" ").upper() or None)
             try:
-                return decode_m1_frame(frame, modbus.calculate_crc)
+                return replace(decode_m1_frame(frame, modbus.calculate_crc), target_flow=self.target_flow)
             except ValueError as error:
                 return M1Reading(f"05-01回包无效：{error}", frame=frame.hex(" ").upper() or None)
 

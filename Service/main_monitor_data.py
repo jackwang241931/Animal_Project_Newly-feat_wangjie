@@ -127,6 +127,8 @@ def _flow_control_guard(action):
         raise RuntimeError("校准期间暂不执行手动流量操作")
     if action == "save_m1_target":
         return
+    if action == "set_m1_target" and phase != "running":
+        raise RuntimeError("实验运行时才可调整05-01的实际目标")
     if _environment_module_only_enabled():
         raise RuntimeError("仅环境模块模式未启用气路")
     setting = global_setting.get_setting("experiment_setting", None)
@@ -220,8 +222,16 @@ def _submit_flow_control(request):
             audit_directory=resolve_project_path("log/flow_control"),
             defaults_saved=_flow_defaults_saved,
             setpoints_confirmed=remember_flow_setpoints,
+            m1_target_setter=_set_running_m1_target,
         )
     _flow_control_service.submit(request)
+
+
+def _set_running_m1_target(target, *, check):
+    board = global_setting.get_setting(BOARD_KEY)
+    if board is None:
+        raise RuntimeError("当前实验未接入05-01")
+    return board.set_target_flow(target, check=check)
 
 
 def _stop_ufc_activity_before_emergency_command():
@@ -3382,7 +3392,10 @@ def barrier_action():
         store_Datas.extend((
             {'desc': 'M1气体来源', 'value': BOARD_SOURCE},
             {'desc': 'M1气体采集状态', 'value': m1_reading.status if m1_reading else '等待气路开始运行'},
-            {'desc': 'M1目标流量(mL/min)', 'value': board.target_flow},
+            {'desc': 'M1目标流量(mL/min)', 'value': (
+                m1_reading.target_flow if m1_reading is not None and m1_reading.target_flow is not None
+                else board.target_flow
+            )},
             {'desc': 'M1原始气体报文', 'value': m1_reading.frame if m1_reading else None},
         ))
     if weight_window is not None:
@@ -3635,7 +3648,7 @@ def start():
     parallel_enabled = str(parallel_config.get("enabled", "false")).strip().lower() in {"true", "1", "yes", "on"}
     board = None
     selected = selected_cage_ids(experiment_settings)
-    if gas_enabled and parallel_enabled and 1 in selected and startup_calibration_mode in {"", "none"}:
+    if gas_enabled and parallel_enabled and 1 in selected:
         try:
             board = ParallelM1Board(
                 m1_flow_target(gas_config),
