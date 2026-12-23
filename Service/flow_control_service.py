@@ -10,7 +10,10 @@ from pathlib import Path
 
 from loguru import logger
 
-from public.function.ufc_flow_control import build_flow_command, channel_number, flow_value, parse_flow_response, save_flow_defaults
+from public.function.ufc_flow_control import (
+    build_flow_command, channel_number, flow_value, parse_flow_response,
+    remember_m1_flow_target, save_flow_defaults, save_m1_flow_target,
+)
 
 
 class FlowControlService:
@@ -80,11 +83,17 @@ class FlowControlService:
         action = str(request.get("action") or "")
         result = {"request_id": request.get("request_id"), "action": action, "complete": True,
                   "success": False, "message": "", "rows": []}
-        if action not in {"read", "set", "save_defaults", "ufc_enable", "pump"}:
+        if action not in {"read", "set", "save_defaults", "save_m1_target", "ufc_enable", "pump"}:
             result["message"] = "不支持的流量操作"
             return result
         try:
             self._check(action, generation)
+            if action == "save_m1_target":
+                target = save_m1_flow_target(self.config_path, request.get("value"))
+                remember_m1_flow_target(target)
+                result.update(success=True, value=target, message=f"已保存 {target} mL/min，下次启动新板时生效。")
+                self._audit({"action": action, "value": target, "success": True, "request_id": request.get("request_id")})
+                return result
             port = self.port_provider()
             result["port"] = port
             if request.get("port") is not None and request["port"] != port:
@@ -154,6 +163,6 @@ class FlowControlService:
                 result["message"] = f"已完成{count}/{len(channels)}路" + ("，详情见各行结果" if count < len(channels) else "")
         except Exception as error:
             result["success"], result["message"] = False, str(error)
-            if action in {"pump", "ufc_enable", "save_defaults"}:
+            if action in {"pump", "ufc_enable", "save_defaults", "save_m1_target"}:
                 self._audit({"action": action, "value": request.get("value"), "success": False, "message": str(error)})
         return result

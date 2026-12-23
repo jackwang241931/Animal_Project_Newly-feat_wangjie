@@ -40,7 +40,7 @@ from public.function.Modbus.parallel_m1 import BOARD_KEY, BOARD_SOURCE, Parallel
 from Service.UFC_UGC_ZOS_Service.function.o2_compensation import calculate_o2_compensated
 from public.function.cage_control_commands import build_cage_control_command
 from Service.flow_control_service import FlowControlService
-from public.function.ufc_flow_control import control_options, remember_flow_setpoints
+from public.function.ufc_flow_control import control_options, m1_flow_target, remember_flow_setpoints
 from public.util.project_paths import resolve_project_path
 from public.function.Monitor_data_storage.DataStorage import StorageResult, store_data_with_result, DataItem
 from public.function.Monitor_data_storage.metabolism import (
@@ -125,6 +125,8 @@ def _flow_control_guard(action):
     controller = ufc_ugc_zos_thread
     if global_setting.get_setting("is_calibrating", False) or (controller is not None and getattr(controller, "standalone_calibration_active", False)):
         raise RuntimeError("校准期间暂不执行手动流量操作")
+    if action == "save_m1_target":
+        return
     if _environment_module_only_enabled():
         raise RuntimeError("仅环境模块模式未启用气路")
     setting = global_setting.get_setting("experiment_setting", None)
@@ -3628,14 +3630,15 @@ def start():
         _send_main_window_status("start_experiment_failed", message)
         return
 
-    parallel_config = (global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {}).get("PARALLEL_M1", {})
+    gas_config = global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {}
+    parallel_config = gas_config.get("PARALLEL_M1", {})
     parallel_enabled = str(parallel_config.get("enabled", "false")).strip().lower() in {"true", "1", "yes", "on"}
     board = None
     selected = selected_cage_ids(experiment_settings)
     if gas_enabled and parallel_enabled and 1 in selected and startup_calibration_mode in {"", "none"}:
         try:
             board = ParallelM1Board(
-                parallel_config.get("target_flow_ml_min", 2000),
+                m1_flow_target(gas_config),
                 lambda message: _send_main_window_status("gap_system_running_state", message),
             )
         except (TypeError, ValueError) as error:

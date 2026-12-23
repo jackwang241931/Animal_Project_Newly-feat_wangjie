@@ -15,6 +15,9 @@ from public.config_class.global_setting import global_setting
 DEFAULT_SETPOINTS = (870, 870, 990, 800, 940, 870, 810, 920, 920)
 MIN_FLOW = 0
 MAX_FLOW = 5000
+MIN_M1_FLOW = 0
+MAX_M1_FLOW = 5000
+DEFAULT_M1_FLOW = 2000
 _session_lock = threading.Lock()
 _SESSION_SETPOINTS_KEY = "ufc_confirmed_session_setpoints"
 
@@ -55,16 +58,30 @@ def control_options(config=None):
     return values
 
 
-def flow_value(value):
+def flow_value(value, *, minimum=MIN_FLOW, maximum=MAX_FLOW):
+    error_message = f"流量必须是{minimum}～{maximum}之间的整数，单位mL/min"
     if isinstance(value, bool):
-        raise ValueError("流量必须是0～5000之间的整数，单位mL/min")
+        raise ValueError(error_message)
     try:
         numeric = float(value)
     except (ValueError, TypeError, OverflowError) as error:
-        raise ValueError("流量必须是0～5000之间的整数，单位mL/min") from error
-    if not math.isfinite(numeric) or not numeric.is_integer() or not MIN_FLOW <= numeric <= MAX_FLOW:
-        raise ValueError("流量必须是0～5000之间的整数，单位mL/min")
+        raise ValueError(error_message) from error
+    if not math.isfinite(numeric) or not numeric.is_integer() or not minimum <= numeric <= maximum:
+        raise ValueError(error_message)
     return int(numeric)
+
+
+def m1_flow_target(config):
+    raw_value = (config or {}).get("PARALLEL_M1", {}).get("target_flow_ml_min", DEFAULT_M1_FLOW)
+    if isinstance(raw_value, str):
+        raw_value = raw_value.partition(";")[0].strip()
+    return flow_value(raw_value, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
+
+
+def remember_m1_flow_target(target):
+    config = dict(global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {})
+    config["PARALLEL_M1"] = {**config.get("PARALLEL_M1", {}), "target_flow_ml_min": target}
+    global_setting.set_setting("UFC_UGC_ZOS_config", config)
 
 
 def channel_number(value):
@@ -149,42 +166,53 @@ def save_flow_defaults(path, values):
     normalized = {channel_number(key): flow_value(value) for key, value in values.items()}
     if set(normalized) != set(range(1, 10)):
         raise ValueError("保存默认值需要九路已确认的设备设定")
+    _save_flow_settings(path, "UFC", {f"flow_setpoint_channel_{ch}": normalized[ch] for ch in range(1, 10)})
+    return normalized
+
+
+def save_m1_flow_target(path, value):
+    target = flow_value(value, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
+    _save_flow_settings(path, "PARALLEL_M1", {"target_flow_ml_min": target})
+    return target
+
+
+def _save_flow_settings(path, section_name, values):
     path = Path(path)
     original = path.read_bytes()
     bom = original.startswith(b"\xef\xbb\xbf")
     content = original.decode("utf-8-sig")
     newline = "\r\n" if "\r\n" in content else "\n"
     lines = content.splitlines(keepends=True)
-    output, in_ufc, found_section, written = [], False, False, set()
+    output, in_section, found_section, written = [], False, False, set()
 
     def append_missing():
-        if output and not output[-1].endswith(("\n", "\r")):
-            output[-1] += newline
-        for channel in range(1, 10):
-            if channel not in written:
-                output.append(f"flow_setpoint_channel_{channel} = {normalized[channel]}{newline}")
-                written.add(channel)
+        for key, value in values.items():
+            if key not in written:
+                if output and not output[-1].endswith(("\n", "\r")):
+                    output[-1] += newline
+                output.append(f"{key} = {value}{newline}")
+                written.add(key)
 
     for line in lines:
         section = re.match(r"^\s*\[([^]]+)]", line)
         if section:
-            if in_ufc:
+            if in_section:
                 append_missing()
-            in_ufc = section.group(1).strip().upper() == "UFC"
-            found_section |= in_ufc
-        match = re.match(r"^(\s*flow_setpoint_channel_([1-9])\s*=\s*)([^;\r\n]*)(.*)$", line, re.IGNORECASE)
-        if in_ufc and match:
-            channel = int(match.group(2))
+            in_section = section.group(1).strip().upper() == section_name
+            found_section |= in_section
+        match = re.match(r"^(\s*([\w]+)\s*=[ \t]*)([^;\r\n]*)(.*)$", line)
+        key = match.group(2).lower() if match else None
+        if in_section and key in values:
             suffix = match.group(4).rstrip("\r\n")
             ending = newline if line.endswith(("\n", "\r")) else ""
-            output.append(f"{match.group(1)}{normalized[channel]}{(' ' + suffix.lstrip()) if suffix else ''}{ending}")
-            written.add(channel)
+            output.append(f"{match.group(1)}{values[key]}{(' ' + suffix.lstrip()) if suffix else ''}{ending}")
+            written.add(key)
         else:
             output.append(line)
     if not found_section:
         if output and not output[-1].endswith(("\n", "\r")):
             output[-1] += newline
-        output.append(f"[UFC]{newline}")
+        output.append(f"[{section_name}]{newline}")
     append_missing()
     temporary = None
     try:
@@ -197,4 +225,3 @@ def save_flow_defaults(path, values):
     finally:
         if temporary is not None and temporary.exists():
             temporary.unlink()
-    return normalized

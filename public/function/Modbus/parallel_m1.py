@@ -9,6 +9,7 @@ from loguru import logger
 
 from public.config_class.global_setting import global_setting
 from public.function.Modbus.response_match import matches_ufc_status_response
+from public.function.ufc_flow_control import MAX_M1_FLOW, MIN_M1_FLOW, flow_value
 
 
 BOARD_KEY = "parallel_m1_board"
@@ -71,9 +72,7 @@ def is_parallel_m1(cage_index, cages):
 
 class ParallelM1Board:
     def __init__(self, target_flow, report_status):
-        self.target_flow = int(target_flow)
-        if not 0 < self.target_flow <= 2000:
-            raise ValueError("05-01 的启动流量必须在 1～2000 mL/min")
+        self.target_flow = flow_value(target_flow, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
         self.report_status = report_status
         self._cancelled = Event()
         self._prepared = False

@@ -13,7 +13,9 @@ from PyQt6.QtWidgets import (
 )
 
 from public.config_class.global_setting import global_setting
-from public.function.ufc_flow_control import DEFAULT_SETPOINTS, MAX_FLOW, control_options
+from public.function.ufc_flow_control import (
+    DEFAULT_M1_FLOW, DEFAULT_SETPOINTS, MAX_FLOW, MAX_M1_FLOW, MIN_M1_FLOW, control_options, m1_flow_target,
+)
 
 
 class FlowControlWidget(QFrame):
@@ -68,6 +70,27 @@ class FlowControlWidget(QFrame):
         toolbar.addWidget(self.auto_refresh, 0, 5)
         toolbar.setColumnStretch(6, 1)
         layout.addLayout(toolbar)
+        m1_controls = QHBoxLayout()
+        m1_title = QLabel("1 号笼新板（05-01）启动目标")
+        m1_controls.addWidget(m1_title)
+        self.m1_target = QSpinBox()
+        self.m1_target.setRange(MIN_M1_FLOW, MAX_M1_FLOW)
+        self.m1_target.setSuffix(" mL/min")
+        self.m1_target.setAccessibleName(m1_title.text())
+        self.m1_feedback = QLabel("下次启动新板时生效")
+        self.m1_feedback.setProperty("hint", True)
+        self.m1_feedback.setWordWrap(True)
+        try:
+            self.m1_target.setValue(m1_flow_target(global_setting.get_setting("UFC_UGC_ZOS_config", {})))
+        except ValueError:
+            self.m1_target.setValue(DEFAULT_M1_FLOW)
+            self.m1_feedback.setText("已保存的目标值无效，请重新设置并保存。")
+        m1_controls.addWidget(self.m1_target)
+        self.m1_save_button = QPushButton("保存启动目标")
+        self.m1_save_button.clicked.connect(lambda: self._request("save_m1_target", value=self.m1_target.value()))
+        m1_controls.addWidget(self.m1_save_button)
+        m1_controls.addWidget(self.m1_feedback, 1)
+        layout.addLayout(m1_controls)
         self.table = QTableWidget(9, 8)
         self.table.setHorizontalHeaderLabels(["批量", "通道", "设备当前设定", "实测流量", "目标值", "操作", "执行结果", "读取时间"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -167,7 +190,9 @@ class FlowControlWidget(QFrame):
         context = self._context()
         port = context.get("port")
         if port != self._port:
-            self._port, self._pending, self._last_success = port, None, None
+            self._port, self._last_success = port, None
+            if self._pending is not None and self._pending["action"] != "save_m1_target":
+                self._pending = None
             self._last_debug.clear()
             for channel in self._rows:
                 for column in (2, 3, 7):
@@ -190,6 +215,9 @@ class FlowControlWidget(QFrame):
         self.apply_selected.setEnabled(can_send and any(row["check"].isChecked() for row in self._rows.values()))
         self.read_button.setEnabled(can_send)
         self.save_button.setEnabled(can_send)
+        saving_m1 = self._pending is not None and self._pending["action"] == "save_m1_target"
+        self.m1_target.setEnabled(not busy and not saving_m1)
+        self.m1_save_button.setEnabled(bool(context.get("backend_ready")) and not busy and self._pending is None)
         for button in self.debug_buttons:
             button.setEnabled(can_send and phase not in {"running", "monitoring"})
         state = f"UFC最近响应 {datetime.fromtimestamp(self._last_success):%H:%M:%S}" if self._last_success is not None else "待读取设备"
@@ -232,13 +260,18 @@ class FlowControlWidget(QFrame):
         self.refresh_context()
         context = self._context()
         phase = context.get("experiment_status", "unknown")
+        saves_m1 = action == "save_m1_target"
+        feedback = self.m1_feedback if saves_m1 else self.feedback
         if self._pending is not None:
             return
-        if not context.get("port") or not context.get("backend_ready") or not context.get("gas_enabled", True):
+        if saves_m1 and not context.get("backend_ready"):
+            feedback.setText("后台采集服务未连接，暂时无法保存。")
+            return
+        if not saves_m1 and (not context.get("port") or not context.get("backend_ready") or not context.get("gas_enabled", True)):
             self.feedback.setText("操作未发送：请确认串口、后台采集服务及气路模块。")
             return
         if phase in {"starting", "stopping"} or context.get("calibrating", False):
-            self.feedback.setText("启停或校准流程进行中，请等待完成后再操作。")
+            feedback.setText("启停或校准流程进行中，请等待完成后再操作。")
             return
         if action in {"pump", "ufc_enable"} and phase in {"running", "monitoring"}:
             self.feedback.setText("实验运行期间由现有流程管理UFC和气泵开关。")
@@ -247,15 +280,15 @@ class FlowControlWidget(QFrame):
             self.feedback.setText("请先勾选需要设置的通道。")
             return
         request = {"request_id": uuid.uuid4().hex, "action": action, "channels": channels or [],
-                   "value": value, "port": context["port"]}
+                   "value": value, "port": None if saves_m1 else context["port"]}
         self._pending = request
         count = 9 if action == "save_defaults" else max(1, len(channels or []))
         self._pending_deadline = time.monotonic() + count * self._options["command_timeout_seconds"] * 4 + 15
         if not self._send_request(request):
             self._pending = None
-            self.feedback.setText("操作请求未发送，请确认后台采集服务。")
+            feedback.setText("操作请求未发送，请确认后台采集服务。")
         else:
-            self.feedback.setText("请求已发送，等待设备确认；实测流量以设备返回值为准。")
+            feedback.setText("正在保存…" if saves_m1 else "请求已发送，等待设备确认；实测流量以设备返回值为准。")
         self.refresh_context()
 
     def on_response(self, response):
@@ -290,13 +323,17 @@ class FlowControlWidget(QFrame):
                 config = global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {}
                 config.setdefault("UFC", {}).update({f"flow_setpoint_channel_{ch}": value for ch, value in response["defaults"].items()})
                 global_setting.set_setting("UFC_UGC_ZOS_config", config)
-            self.feedback.setText(str(response.get("message") or ("操作完成" if response.get("success") else "操作失败")))
+            feedback = self.m1_feedback if response.get("action") == "save_m1_target" else self.feedback
+            feedback.setText(str(response.get("message") or ("操作完成" if response.get("success") else "操作失败")))
             self._pending = None
             self.refresh_context()
 
     def _poll(self):
         if self._pending is not None and time.monotonic() > self._pending_deadline:
-            self.feedback.setText("等待流量操作响应超时，请检查后台和设备连接。")
+            if self._pending["action"] == "save_m1_target":
+                self.m1_feedback.setText("保存等待超时，请确认后台采集服务。")
+            else:
+                self.feedback.setText("等待流量操作响应超时，请检查后台和设备连接。")
             self._pending = None
             self.refresh_context()
         if not self.isVisible() or not self.auto_refresh.isChecked() or self._pending is not None:

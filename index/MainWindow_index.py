@@ -51,6 +51,7 @@ from public.entity.enum.Public_Enum import BaseInterfaceType, AppState, Tutorial
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Modbus.New_Mod_Bus import ModbusRTUMasterNew
 from public.function.promise.AsyPromise import AsyPromise
+from public.function.ufc_flow_control import remember_m1_flow_target
 from public.system_health import ExperimentRunState, HealthPolicy, HealthState, HealthStore
 from public.system_health.faults import FaultNotificationTracker, display_health_scope
 from public.util.custom_data_file_util import custom_data_file_util
@@ -2117,6 +2118,8 @@ class MainWindow_Index(ThemedWindow):
             page.on_cage_control_response(response)
 
     def _on_flow_control_response(self, response) -> None:
+        if isinstance(response, dict) and response.get("action") == "save_m1_target" and response.get("success"):
+            remember_m1_flow_target(response["value"])
         page = getattr(self, "experiment_control_page", None)
         if page is not None:
             page.flow_control.on_response(response)
@@ -3691,7 +3694,7 @@ class MainWindow_Index(ThemedWindow):
         control_page = getattr(self, "experiment_control_page", None)
         flow_control = getattr(control_page, "flow_control", None)
         if flow_control is not None and flow_control.has_pending_operation:
-            self._reject_experiment_start("流量操作正在等待设备确认，请完成后再开始实验。")
+            self._reject_experiment_start("流量操作尚未完成，请等待后再开始实验。")
             return
         setting = global_setting.get_setting("experiment_setting", None)
         if (global_setting.get_setting("confirmed_serial_setting", None) is not setting
