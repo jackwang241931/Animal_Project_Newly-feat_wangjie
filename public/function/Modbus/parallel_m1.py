@@ -75,6 +75,7 @@ class ParallelM1Board:
         self._warmup_until = 0.0
         self._touched = False
         self._close_attempted = False
+        self._close_confirmed = None
         self._startup_status = "新板尚未启动"
 
     def cancel(self):
@@ -222,8 +223,10 @@ class ParallelM1Board:
     def close(self):
         """Try the board shutdown once plus one retry across all stop callers."""
         self.cancel()
-        if not self._touched or self._close_attempted:
-            return
+        if not self._touched:
+            return None
+        if self._close_attempted:
+            return bool(self._close_confirmed)
 
         def write_shutdown(modbus):
             if self._close_attempted:
@@ -234,7 +237,9 @@ class ParallelM1Board:
 
         result = self._run_locked(write_shutdown, shutdown=True)
         if result is not None:
+            self._close_confirmed = bool(result)
             if result:
                 self._report("05-01 已确认关断")
             else:
                 self._report("新板关断未确认，需现场重启", failed=True)
+        return self._close_confirmed

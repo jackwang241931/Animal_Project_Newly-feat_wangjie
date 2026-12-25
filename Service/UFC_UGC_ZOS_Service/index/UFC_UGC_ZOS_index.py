@@ -1470,6 +1470,22 @@ class UFC_UGC_ZOS_index(MyQThread):
                 time=time_util.get_format_from_time(time.time()),
             ))
 
+    def _record_path_shutdown_failure(self, module_name, error):
+        """Report a terminal failure without claiming the hardware is closed."""
+        self._record_shutdown_error(module_name, error)
+        title = {
+            "UFC": "stop_ufc_gap_system_return",
+            "UGC": "stop_ugc_gap_system_return",
+            "ZOS": "stop_zos_gap_system_return",
+        }.get(module_name)
+        queue = global_setting.get_setting("queue", None)
+        if title and queue:
+            queue.put(ObjectQueueItem(
+                origin="UFC_UGC_ZOS_index", to="MainWindow_index", title=title,
+                data={"success": False, "detail": f"{module_name}关闭未确认：{error}"},
+                time=time_util.get_format_from_time(time.time()),
+            ))
+
     def _request_stop_active_calibrations(self):
         current_type = global_setting.get_setting("current_calibration_type", None)
         active_calibrations = []
@@ -1527,22 +1543,26 @@ class UFC_UGC_ZOS_index(MyQThread):
             if board is not None:
                 # ZOS has already switched back. Continue the old pump stop
                 # even if the new board's own shutdown echo is missing.
-                board.close()
+                try:
+                    if board.close() is False:
+                        self._record_shutdown_error("05-01新板", "关断未确认，请现场重启")
+                except Exception as exc:
+                    self._record_shutdown_error("05-01新板", exc)
         if path_system is None:
-            self._record_shutdown_error(module_name, "气路对象不存在")
+            self._record_path_shutdown_failure(module_name, "气路对象不存在")
             return self._stop_gas_paths_then_finish(paths, index + 1)
 
         try:
             stop_promise = AsyPromise(path_system.stop)
         except Exception as exc:
-            self._record_shutdown_error(module_name, exc)
+            self._record_path_shutdown_failure(module_name, exc)
             return self._stop_gas_paths_then_finish(paths, index + 1)
 
         return stop_promise.then(
             lambda _: self._stop_gas_paths_then_finish(paths, index + 1)
         ).catch(
             lambda error: (
-                self._record_shutdown_error(module_name, error),
+                self._record_path_shutdown_failure(module_name, error),
                 self._stop_gas_paths_then_finish(paths, index + 1),
             )[1]
         )

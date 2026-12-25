@@ -856,6 +856,11 @@ class MainWindow_Index(ThemedWindow):
         """Keep Qt alive if a GUI worker cannot be joined safely."""
         from public.entity.MyQThread import stop_registered_qthreads
 
+        if not self._confirm_unconfirmed_shutdown_exit():
+            event.ignore()
+            self.setEnabled(True)
+            return
+
         watchdog = getattr(self, "_gui_watchdog", None)
         if watchdog is not None:
             watchdog.pause_gui_watchdog()
@@ -879,6 +884,30 @@ class MainWindow_Index(ThemedWindow):
             "关闭暂缓",
             "后台界面线程尚未退出。程序保持打开以避免崩溃；请稍后再关闭。",
         )
+
+    def _confirm_unconfirmed_shutdown_exit(self):
+        """Ask for acknowledgement only when stopping was not confirmed."""
+        if not self._stop_operation_failed or self._shutdown_exit_acknowledged:
+            return True
+
+        details = "\n".join(str(item) for item in self._stop_backend_issue_details)
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("设备关闭状态未确认")
+        dialog.setText("部分设备的关闭状态未确认。请现场检查气泵、阀门及相关设备，并按设备规程重启相关设备。")
+        dialog.setInformativeText("点击“已知晓并退出”后关闭上位机。设备是否已安全关闭仍需现场确认。")
+        if details:
+            dialog.setDetailedText(details)
+        acknowledge = dialog.addButton("已知晓并退出", QMessageBox.ButtonRole.AcceptRole)
+        cancel = dialog.addButton("暂不退出", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() is not acknowledge:
+            return False
+        self._shutdown_exit_acknowledged = True
+        logger.warning("用户已知晓设备关闭状态未确认，继续退出上位机")
+        return True
 
     def closeEvent(self, event):
         if self._close_without_confirmation:
@@ -1100,6 +1129,7 @@ class MainWindow_Index(ThemedWindow):
         self._stop_backend_complete = False
         self._stop_backend_grace_complete = False
         self._stop_operation_failed = False
+        self._shutdown_exit_acknowledged = False
         self._stop_cleanup_started = False
         self._stop_archive_ready = False
         self._stop_archive_started = False
@@ -4359,6 +4389,7 @@ class MainWindow_Index(ThemedWindow):
         read_queue_data_thread._stop_ack_titles.clear()
         self.pending_stop_export_success_path = None
         self._stop_operation_failed = False
+        self._shutdown_exit_acknowledged = False
         if self._gas_path_timeout_timer is not None:
             self._gas_path_timeout_timer.stop()
             self._gas_path_timeout_timer = None

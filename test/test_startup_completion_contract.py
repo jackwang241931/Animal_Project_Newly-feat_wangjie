@@ -388,7 +388,11 @@ class StartupCompletionContractTests(unittest.TestCase):
         self.assertIn("self.stop_experiment()", close_source)
         self.assertIn("ExperimentRunState.STOPPED", close_after_stop_source)
         self.assertIn("ExperimentRunState.STOP_FAILED", close_after_stop_source)
-        self.assertIn("if self._stop_operation_failed:", close_after_stop_source)
+        barrier_source = ast.get_source_segment(
+            main_window_text,
+            _class_method(main_window_path, "MainWindow_Index", "_accept_close_after_thread_barrier"),
+        )
+        self.assertIn("self._confirm_unconfirmed_shutdown_exit()", barrier_source)
 
         gui_path = PROJECT_ROOT / "Service" / "main_gui.py"
         gui_text = gui_path.read_text(encoding="utf-8-sig")
@@ -720,7 +724,7 @@ class StartupCompletionContractTests(unittest.TestCase):
         fake._show_pending_stop_export_success_message.assert_called_once_with()
         fake._show_stop_export_failure_message.assert_not_called()
 
-    def test_unconfirmed_hardware_stop_keeps_gui_open_after_warning(self):
+    def test_unconfirmed_hardware_stop_requests_acknowledged_close(self):
         from index.MainWindow_index import MainWindow_Index
         from public.system_health import ExperimentRunState
 
@@ -728,9 +732,15 @@ class StartupCompletionContractTests(unittest.TestCase):
             _close_after_stop=True,
             workflow_run_state=ExperimentRunState.STOP_FAILED,
             _stop_operation_failed=True,
+            _close_without_confirmation=False,
+            open_windows=[],
+            close=Mock(),
         )
-        MainWindow_Index._close_after_stop_if_requested(fake)
+        with patch("index.MainWindow_index.QTimer.singleShot") as single_shot:
+            MainWindow_Index._close_after_stop_if_requested(fake)
         self.assertFalse(fake._close_after_stop)
+        self.assertTrue(fake._close_without_confirmation)
+        single_shot.assert_called_once_with(0, fake.close)
 
     def test_camera_stop_has_terminal_receipt_even_without_camera_instances(self):
         deep_path = PROJECT_ROOT / "Service" / "main_deep_camera.py"
