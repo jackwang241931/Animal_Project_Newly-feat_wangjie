@@ -17,9 +17,16 @@ from PyQt6.QtWidgets import (
     QSpinBox, QDoubleSpinBox, QTimeEdit, QButtonGroup, QFileDialog, QMessageBox,
 )
 from public.config_class.global_setting import global_setting
+from public.config_class.ini_parser import ini_parser
 from public.entity.experiment_setting_entity import Group, Animal, AnimalGroupRecord
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Modbus.COM_Scan import scan_serial_ports_with_id
+from public.function.ufc_flow_control import (
+    DEFAULT_M1_CO2_TOLERANCES_PPM,
+    MAX_M1_CO2_TOLERANCE_PPM,
+    m1_co2_tolerances_ppm,
+    save_m1_co2_tolerances_ppm,
+)
 from public.util.time_util import time_util
 from public.dao.SQLite.Experiment_Setting_DAO_Handle import Experiment_Setting_DAO_Handle
 from public.util.custom_data_file_util import custom_template_file_util
@@ -29,6 +36,9 @@ from public.util.lighting_schedule import (
     normalize_lighting_schedule,
 )
 from public.util.project_paths import PROJECT_ROOT
+
+
+_GAS_CONFIG_PATH = PROJECT_ROOT / "config" / "UFC_UGC_ZOS_Test.ini"
 
 
 class BehaviorCategorySelector(QWidget):
@@ -356,8 +366,45 @@ class ExperimentConfigPage(QWidget):
             3,
             0.01,
         )
+        try:
+            m1_tolerances = m1_co2_tolerances_ppm(ini_parser(_GAS_CONFIG_PATH).read())
+        except ValueError as error:
+            logger.warning(f"读取05-01 CO₂允许偏差失败，界面使用默认值：{error}")
+            m1_tolerances = DEFAULT_M1_CO2_TOLERANCES_PPM
+        self.m1_co2_zero_tolerance, self.m1_co2_span_tolerance = (
+            self._add_m1_co2_tolerance_row(grid, 3, "05-01 CO₂校零允许偏差", m1_tolerances[0]),
+            self._add_m1_co2_tolerance_row(grid, 4, "05-01 CO₂ Span允许偏差", m1_tolerances[1]),
+        )
+        save_m1_tolerances = QPushButton("保存新板允许偏差")
+        save_m1_tolerances.clicked.connect(self._save_m1_co2_tolerances)
+        grid.addWidget(save_m1_tolerances, 5, 1)
         layout.addLayout(grid)
         return card
+
+    @staticmethod
+    def _add_m1_co2_tolerance_row(grid, row, text, value):
+        label = QLabel(text)
+        label.setObjectName("calibrationGasLabel")
+        editor = QDoubleSpinBox()
+        editor.setDecimals(4)
+        editor.setRange(0, MAX_M1_CO2_TOLERANCE_PPM)
+        editor.setSuffix(" ppm")
+        editor.setValue(value)
+        grid.addWidget(label, row, 0)
+        grid.addWidget(editor, row, 1)
+        return editor
+
+    def _save_m1_co2_tolerances(self):
+        try:
+            save_m1_co2_tolerances_ppm(
+                _GAS_CONFIG_PATH,
+                self.m1_co2_zero_tolerance.value(),
+                self.m1_co2_span_tolerance.value(),
+            )
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "保存失败", f"无法保存新板CO₂允许偏差。\n{error}")
+            return
+        QMessageBox.information(self, "已保存", "05-01 新板CO₂允许偏差已保存。")
 
     def _legacy_device_page(self):
         main_window = self._find_main_window()

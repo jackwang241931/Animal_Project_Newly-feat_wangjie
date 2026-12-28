@@ -9,6 +9,9 @@ from Service.UFC_UGC_ZOS_Service.function.calibration_channels import (
     get_enabled_calibration_channels,
     hardware_channel_to_handler_name,
 )
+from Service.UFC_UGC_ZOS_Service.function.gas_calibration.parallel_m1_calibration import (
+    M1_O2_MAX_ROUNDS, M1_O2_POINTS, m1_o2_missing_points, read_m1_o2_sample,
+)
 from public.config_class.global_setting import global_setting
 from public.entity.enum.Public_Enum import GapSystem_Running_Type
 from public.function.promise.AsyPromise import AsyPromise
@@ -51,6 +54,7 @@ class Startup_Air_Calibration:
         self.o2_failure_reason = None
         self._pending_full_o2_handler = None
         self._external_stop_checker = None
+        self.parallel_m1_board = None
         self.calibration_outcome = {
             "status": "not_started",
             "display_status": "Air空气校准未开始",
@@ -346,6 +350,7 @@ class Startup_Air_Calibration:
         if not handler_channels:
             raise RuntimeError("空气校准缺少已启用通道")
         continued_handler = self._pending_full_o2_handler
+        o2_target_points = M1_O2_POINTS if self.parallel_m1_board is not None else target_points
         self._pending_full_o2_handler = None
         if continued_handler is not None:
             # Keep the Span samples in the v5 handler so Air can fit the same
@@ -355,14 +360,14 @@ class Startup_Air_Calibration:
                 raise RuntimeError("O2 Span校准状态已失效，无法继续完整Air空气校准")
             if set(getattr(continued_handler, "channels", [])) != set(handler_channels):
                 raise RuntimeError("O2 Span与Air阶段的已启用通道不一致")
-            continued_handler.set_target_points(target_points)
+            continued_handler.set_target_points(o2_target_points)
             self.o2_calibration_handler = continued_handler
             self._send_text(
-                f"{self.name}继续使用已完成Span采样的O2处理器，Air阶段目标点数 {target_points}"
+                f"{self.name}继续使用已完成Span采样的O2处理器，Air阶段目标点数 {o2_target_points}"
             )
         else:
             self.o2_calibration_handler = create_o2_calibration_handler(
-                target_points=target_points,
+                target_points=o2_target_points,
                 channels=handler_channels,
             )
         self.co2_calibration_handler = CO2CalibrationHandler(target_points=target_points)
@@ -505,6 +510,15 @@ class Startup_Air_Calibration:
         ).catch(lambda e: reject(e))
 
     def wait_air_calibration_prepare(self, resolve, reject):
+        if self.parallel_m1_board is not None:
+            try:
+                if self._is_external_stop_requested():
+                    raise RuntimeError("已收到停止请求，取消05-01空气校准")
+                self.parallel_m1_board.begin_calibration(reduce_flow=False)
+                self.parallel_m1_board.switch_to_calibration_gas()
+            except Exception as exc:
+                reject(exc)
+                return
         wait_seconds = self._normalize_startup_wait_seconds()
         if wait_seconds == 0:
             self._send_text(f"{self.name}等待阶段已跳过")
@@ -555,6 +569,7 @@ class Startup_Air_Calibration:
         )
 
         channel_index = 0
+        o2_rounds = 0
         while True:
             if self._is_external_stop_requested():
                 reject(f"{self.name}已收到停止请求")
@@ -571,7 +586,15 @@ class Startup_Air_Calibration:
             snapshot = self._read_zos_channel_snapshot(channel)
             if snapshot is not None:
                 snapshot = self._normalize_snapshot_with_previous(channel, snapshot)
-            if snapshot is None and co2_snapshot is None:
+            old_snapshot = snapshot
+            use_new_m1 = self.parallel_m1_board is not None and channel == 0
+            if use_new_m1:
+                snapshot = (
+                    read_m1_o2_sample(self.parallel_m1_board)
+                    if self.o2_failure_reason is None
+                    else None
+                )
+            if snapshot is None and co2_snapshot is None and old_snapshot is None:
                 logger.warning(f"{self.name}读取 {display_name} O2 / CO2 数据失败")
             else:
                 if snapshot is not None:
@@ -580,11 +603,14 @@ class Startup_Air_Calibration:
                         oxygen_pressure_value=snapshot["gas_pressure"],
                     )
                     channel_name = self._channel_to_handler_name(channel)
-                    o2_filter_result = self.o2_calibration_filter.filter_with_status(
-                        channel_name,
-                        snapshot["o2_percent"],
-                    )
-                    cleaned_o2_percent = o2_filter_result["value"]
+                    if use_new_m1:
+                        cleaned_o2_percent = snapshot["o2_percent"]
+                    else:
+                        o2_filter_result = self.o2_calibration_filter.filter_with_status(
+                            channel_name,
+                            snapshot["o2_percent"],
+                        )
+                        cleaned_o2_percent = o2_filter_result["value"]
                     if cleaned_o2_percent is None:
                         logger.warning(
                             f"{self.name}跳过 {display_name} 本次 O2 点："
@@ -613,22 +639,22 @@ class Startup_Air_Calibration:
                 else:
                     logger.warning(f"{self.name}读取 {display_name} O2 数据失败")
 
-                if co2_snapshot is not None and snapshot is not None:
+                if co2_snapshot is not None and old_snapshot is not None:
                     compensated_co2 = self._calculate_pressure_compensated_co2(
                         co2_snapshot.get("raw_co2_ppm"),
-                        snapshot.get("gas_pressure"),
+                        old_snapshot.get("gas_pressure"),
                     )
                     if compensated_co2 is not None:
                         self._send_text(
                             f"{self.name} {display_name} CO2采样："
                             f"原始值={co2_snapshot.get('raw_co2_ppm')}ppm，"
-                            f"ZOS气压={snapshot.get('gas_pressure')}KPa，"
+                            f"ZOS气压={old_snapshot.get('gas_pressure')}KPa，"
                             f"气压补偿后={compensated_co2}ppm；"
                             "校准采样和拟合使用气压补偿后数值"
                         )
                         self.push_calibration_values_to_ui(
                             carbon_value=compensated_co2,
-                            oxygen_pressure_value=snapshot["gas_pressure"],
+                            oxygen_pressure_value=old_snapshot["gas_pressure"],
                         )
                         try:
                             self.co2_calibration_handler.add_data(
@@ -833,6 +859,17 @@ class Startup_Air_Calibration:
                     return
 
             channel_index = (channel_index + 1) % len(active_channels)
+            if channel_index == 0 and self.parallel_m1_board is not None:
+                o2_rounds += 1
+                if o2_rounds == M1_O2_MAX_ROUNDS and self.o2_failure_reason is None:
+                    o2_status = self.o2_calibration_handler.get_status()
+                    counts = o2_status.get("current_counts", {})
+                    missing = m1_o2_missing_points({
+                        self._channel_to_handler_name(ch): counts.get(self._channel_to_handler_name(ch), 0)
+                        for ch in active_channels
+                    })
+                    if missing:
+                        self._record_nonblocking_o2_failure(missing)
 
             current_time = time.time()
             if current_time - last_progress_log_time >= 5:
@@ -870,8 +907,14 @@ class Startup_Air_Calibration:
         }
         self.send_thread.send_message = self.send_message
         AsyPromise(self.send_thread.Send).then(
-            lambda _: self._finish_stop(resolve)
+            lambda _: self._finish_air_path(resolve)
         ).catch(lambda e: reject(e))
+
+    def _finish_air_path(self, resolve):
+        if self.parallel_m1_board is not None:
+            self.parallel_m1_board.finish_calibration()
+            self.parallel_m1_board = None
+        self._finish_stop(resolve)
 
     def _finish_stop(self, resolve):
         stop_time_text = time_util.get_format_from_time(time.time())

@@ -1,4 +1,4 @@
-"""V3.7 gas measurement and control for station 05, channel 01."""
+"""Gas measurement and control for station 05, channel 01."""
 
 from dataclasses import dataclass, field, replace
 from math import isfinite
@@ -77,6 +77,8 @@ class ParallelM1Board:
         self._close_attempted = False
         self._close_confirmed = None
         self._startup_status = "新板尚未启动"
+        self._calibration_q1 = None
+        self.co2_calibration_status = {}
 
     def cancel(self):
         self._cancelled.set()
@@ -100,8 +102,8 @@ class ParallelM1Board:
         )
         return (response or b""), ok, data
 
-    def _write(self, modbus, function, payload, *, shutdown=False):
-        for attempt in range(2):
+    def _write(self, modbus, function, payload, *, shutdown=False, attempts=2):
+        for attempt in range(attempts):
             if not shutdown and self.is_stopping():
                 return False
             try:
@@ -111,7 +113,7 @@ class ParallelM1Board:
                     return True
             except Exception:
                 logger.exception("05-01 指令 {} {} 收发异常", function, payload)
-            if attempt == 0:
+            if attempt + 1 < attempts:
                 logger.warning("05-01 指令 {} {} 未获得匹配回显，重试一次", function, payload)
         return False
 
@@ -192,6 +194,8 @@ class ParallelM1Board:
 
         def write_target(modbus):
             check()
+            if self._calibration_q1 is not None:
+                raise RuntimeError("05-01 正在校准，请在校准结束后调整目标流量")
             if target == self.target_flow:
                 return True
             if not self._write(modbus, "06", f"0130{target:04X}"):
@@ -202,6 +206,83 @@ class ParallelM1Board:
         if not self._run_locked(write_target):
             raise RuntimeError("05-01 流量设定未获得确认")
         return target
+
+    @property
+    def calibration_active(self):
+        return self._calibration_q1 is not None
+
+    def begin_calibration(self, *, reduce_flow):
+        if not self._ready and self._enable_requested and not self._enable_attempted:
+            self.enable(pump_already_on=False)
+        if not self._ready or self.is_stopping():
+            raise RuntimeError(f"05-01 无法进入校准：{self._startup_status}")
+
+        def prepare(modbus):
+            if self.calibration_active:
+                return False
+            self._calibration_q1 = self.target_flow
+            if not reduce_flow or self.target_flow == 900:
+                return True
+            if not self._write(modbus, "06", "01300384"):
+                return False
+            self.target_flow = 900
+            return True
+
+        if not self._run_locked(prepare):
+            raise RuntimeError("05-01 校准降流未确认")
+
+    def switch_to_calibration_gas(self):
+        if not self.calibration_active or not self._run_locked(
+                lambda modbus: self._write(modbus, "05", "0100FF00")):
+            raise RuntimeError("05-01 P2 切换汇流未确认")
+
+    def _restore_calibration(self, modbus, *, shutdown=False):
+        q1 = self._calibration_q1
+        if q1 is None:
+            return True
+        cage_ok = self._write(modbus, "05", "01000000", shutdown=shutdown)
+        # A timed-out write can still have reached the board. Always restore Q1.
+        flow_ok = self._write(modbus, "06", f"0130{q1:04X}", shutdown=shutdown)
+        if flow_ok:
+            self.target_flow = q1
+        if cage_ok and flow_ok:
+            self._calibration_q1 = None
+            self._report(f"05-01 已切回抽笼并恢复 Q1 {q1} mL/min")
+            return True
+        self._report(
+            f"05-01 校准收尾未确认（切回抽笼={cage_ok}，恢复 Q1={flow_ok}）",
+            failed=True,
+        )
+        return False
+
+    def finish_calibration(self):
+        if self.calibration_active and not self.is_stopping():
+            if not self._run_locked(self._restore_calibration):
+                raise RuntimeError("05-01 切回抽笼或恢复 Q1 未确认")
+
+    def set_co2_standard(self, ppm):
+        if not 0 <= ppm <= 0xFFFF:
+            raise ValueError("05-01 CO₂ 标气浓度超出寄存器范围")
+        return self._run_locked(
+            lambda modbus: self._write(modbus, "06", f"0112{ppm:04X}", attempts=1)
+        )
+
+    def trigger_co2_calibration(self, phase):
+        register = {"zero": "0110", "span": "0111"}[phase]
+        return self._run_locked(
+            lambda modbus: self._write(modbus, "06", f"{register}0000", attempts=1)
+        )
+
+    def read_co2_calibration_status(self):
+        def read_status(modbus):
+            frame, ok, _ = self._send(modbus, "05", "04", "01A10001")
+            if ok and len(frame) == 7 and frame[:3] == b"\x05\x04\x02":
+                if modbus.calculate_crc(frame[:-2]) == frame[-2:]:
+                    return int.from_bytes(frame[3:5], "big")
+            return None
+
+        status = self._run_locked(read_status)
+        return None if status is False else status
 
     def read(self):
         if not self._ready:
@@ -233,7 +314,9 @@ class ParallelM1Board:
                 return None
             self._close_attempted = True
             self._ready = False
-            return self._write(modbus, "06", "012BA55A", shutdown=True)
+            restored = self._restore_calibration(modbus, shutdown=True)
+            closed = self._write(modbus, "06", "012BA55A", shutdown=True)
+            return restored and closed
 
         result = self._run_locked(write_shutdown, shutdown=True)
         if result is not None:

@@ -443,6 +443,7 @@ class UFC_UGC_ZOS_index(MyQThread):
     def start_btn_handle_with_air_calibration(self):
         """启动气路，并在进入正常实验前执行 Air 空气校准。"""
         self._prepare_new_start()
+        self.Startup_air_calibration_obj.parallel_m1_board = global_setting.get_setting(BOARD_KEY)
 
         return (
             # 步骤0必须位于所有气路启动命令之前。
@@ -507,7 +508,7 @@ class UFC_UGC_ZOS_index(MyQThread):
             restore_worker_flags()
             reject(exc)
 
-    def co2_span_calibration_obj_calibrate_wrapped(self, resolve, reject):
+    def co2_span_calibration_obj_calibrate_wrapped(self, resolve, reject, *, keep_m1_span_path=False):
         """Run only the CO2 half of the established Span calibration worker."""
         worker = self.Range_carlibration_obj
         previous_co2_only_mode = worker.co2_only_mode
@@ -517,14 +518,17 @@ class UFC_UGC_ZOS_index(MyQThread):
         previous_gas_path_prepared = getattr(
             worker, "gas_path_prepared_before_calibration", False
         )
+        previous_m1_span_path = getattr(worker, "keep_parallel_m1_span_path", False)
         worker.co2_only_mode = True
         worker.keep_gas_path_open_after_calibration = True
         worker.gas_path_prepared_before_calibration = True
+        worker.keep_parallel_m1_span_path = keep_m1_span_path
 
         def restore_worker_flags():
             worker.co2_only_mode = previous_co2_only_mode
             worker.keep_gas_path_open_after_calibration = previous_keep_gas_path
             worker.gas_path_prepared_before_calibration = previous_gas_path_prepared
+            worker.keep_parallel_m1_span_path = previous_m1_span_path
 
         def on_resolve(*args):
             restore_worker_flags()
@@ -613,7 +617,7 @@ class UFC_UGC_ZOS_index(MyQThread):
                     self.co2_zero_calibration_obj_calibrate_wrapped
                 ))
                 .then(lambda _: AsyPromise(
-                    self.co2_span_calibration_obj_calibrate_wrapped
+                    self.co2_span_calibration_obj_calibrate_wrapped, keep_m1_span_path=True
                 ))
                 # CO2零点前后及CO2 Span阶段都保持UFC/气泵开启，
                 # 按1011文档直接进入O2 Span，不再重复启动UFC。
@@ -660,6 +664,7 @@ class UFC_UGC_ZOS_index(MyQThread):
             handler,
             stop_checker=self.Startup_o2_span_air_calibration_obj.is_stop_requested,
         )
+        self.Startup_air_calibration_obj.parallel_m1_board = global_setting.get_setting(BOARD_KEY)
         return handler
 
     def _reject_o2_span_air_start(self, error):
@@ -943,6 +948,7 @@ class UFC_UGC_ZOS_index(MyQThread):
     def _start_standalone_air_calibration(self, resolve, reject):
         """Track whether standalone Air mode needs its explicit end command."""
         self._standalone_air_calibration_started = True
+        self.Startup_air_calibration_obj.parallel_m1_board = global_setting.get_setting(BOARD_KEY)
         self.Startup_air_calibration_obj.start(resolve, reject)
 
     def _stop_standalone_air_calibration(self, resolve, reject):
@@ -1051,6 +1057,7 @@ class UFC_UGC_ZOS_index(MyQThread):
             user_stopped = self._standalone_user_stop_requested
             self._standalone_stop_watchdog_event.set()
         pre_stop_errors = []
+        board = global_setting.get_setting(BOARD_KEY)
 
         def complete(_=None, stop_error=None):
             errors = []
@@ -1060,6 +1067,11 @@ class UFC_UGC_ZOS_index(MyQThread):
                 errors.append(f"安全收尾异常：{stop_error}")
             errors.extend(pre_stop_errors)
             errors.extend(str(item) for item in self._shutdown_errors)
+            if kind == "co2_zero_span" and board is not None and not user_stopped:
+                for phase, label in (("zero", "校零"), ("span", "Span")):
+                    status = board.co2_calibration_status.get(phase)
+                    if status and status != "已确认":
+                        errors.append(f"05-01 CO₂{label}{status}")
             label = self.STANDALONE_CALIBRATION_LABELS.get(kind, kind)
             if user_stopped and not errors:
                 success = True

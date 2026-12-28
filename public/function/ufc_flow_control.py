@@ -18,6 +18,9 @@ MAX_FLOW = 5000
 MIN_M1_FLOW = 0
 MAX_M1_FLOW = 2000
 DEFAULT_M1_FLOW = 2000
+DEFAULT_M1_CO2_TOLERANCES_PPM = (0.0, 20.0)
+MAX_M1_CO2_TOLERANCE_PPM = 1_000_000.0
+_M1_CO2_TOLERANCE_KEYS = ("co2_zero_tolerance_ppm", "co2_span_tolerance_ppm")
 _session_lock = threading.Lock()
 _SESSION_SETPOINTS_KEY = "ufc_confirmed_session_setpoints"
 
@@ -174,6 +177,31 @@ def save_m1_flow_target(path, value):
     target = flow_value(value, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
     _save_flow_settings(path, "PARALLEL_M1", {"target_flow_ml_min": target})
     return target
+
+
+def _co2_tolerance_ppm(value):
+    if isinstance(value, str):
+        value = value.partition(";")[0].strip()
+    try:
+        tolerance = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("CO₂允许偏差必须是有效的ppm数值") from error
+    if not 0 <= tolerance <= MAX_M1_CO2_TOLERANCE_PPM:
+        raise ValueError("CO₂允许偏差必须在0～1000000 ppm之间")
+    return tolerance
+
+
+def m1_co2_tolerances_ppm(config):
+    section = (config or {}).get("PARALLEL_M1", {})
+    return tuple(
+        _co2_tolerance_ppm(section.get(key, default))
+        for key, default in zip(_M1_CO2_TOLERANCE_KEYS, DEFAULT_M1_CO2_TOLERANCES_PPM)
+    )
+
+
+def save_m1_co2_tolerances_ppm(path, zero_ppm, span_ppm):
+    tolerances = (_co2_tolerance_ppm(zero_ppm), _co2_tolerance_ppm(span_ppm))
+    _save_flow_settings(path, "PARALLEL_M1", dict(zip(_M1_CO2_TOLERANCE_KEYS, tolerances)))
 
 
 def _save_flow_settings(path, section_name, values):

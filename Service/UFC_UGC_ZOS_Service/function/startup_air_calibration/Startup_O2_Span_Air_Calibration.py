@@ -8,6 +8,9 @@ from Service.UFC_UGC_ZOS_Service.function.calibration_channels import (
     get_enabled_calibration_channels,
     hardware_channel_to_handler_name,
 )
+from Service.UFC_UGC_ZOS_Service.function.gas_calibration.parallel_m1_calibration import (
+    M1_O2_MAX_ROUNDS, M1_O2_POINTS, m1_o2_missing_points, read_m1_o2_sample,
+)
 from Service.UFC_UGC_ZOS_Service.function.o2_compensation import (
     get_o2_calibration_handler,
     reload_o2_compensation_config,
@@ -15,6 +18,7 @@ from Service.UFC_UGC_ZOS_Service.function.o2_compensation import (
 )
 from public.config_class.global_setting import global_setting
 from public.entity.enum.Public_Enum import GapSystem_Running_Type
+from public.function.Modbus.parallel_m1 import BOARD_KEY
 from public.util.calibration_config_backup import snapshot_calibration_config
 from public.util.number_util import number_util
 from public.util.time_util import time_util
@@ -239,7 +243,7 @@ class Startup_O2_Span_Air_Calibration:
                 self._send_text(f"{phase}置换中 {waited}/{seconds} 秒")
             self._stop_event.wait(min(1.0, remaining))
 
-    def _sample_phase(self, phase, target_points, sample_interval):
+    def _sample_phase(self, phase, target_points, sample_interval, m1_board=None):
         port = global_setting.get_setting("port", None)
         if port is None:
             raise RuntimeError("未选择串口")
@@ -247,6 +251,7 @@ class Startup_O2_Span_Air_Calibration:
         timeout = max(target_points * sample_interval * len(active_channels) * 4, 900)
         started = time.monotonic()
         last_log = 0.0
+        rounds = 0
 
         while True:
             if self._stop_event.is_set():
@@ -255,6 +260,8 @@ class Startup_O2_Span_Air_Calibration:
                 if self._stop_event.is_set():
                     raise RuntimeError("用户停止校准")
                 sample = self._read_channel(port, channel)
+                if m1_board is not None and channel == 0:
+                    sample = read_m1_o2_sample(m1_board)
                 if sample is not None:
                     self._handler.add_data(
                         channel=self._channel_name(channel),
@@ -282,6 +289,16 @@ class Startup_O2_Span_Air_Calibration:
                         f"{phase}采样超时；各通道点数：{counts}"
                     )
                 self._stop_event.wait(sample_interval)
+
+            rounds += 1
+            if m1_board is not None and rounds >= M1_O2_MAX_ROUNDS:
+                counts = self._handler.get_status().get("phase_counts", {}).get(phase, {})
+                missing = m1_o2_missing_points({
+                    self._channel_name(ch): counts.get(self._channel_name(ch), 0)
+                    for ch in active_channels
+                })
+                if missing:
+                    raise RuntimeError(missing)
 
             # Report only after one full REF + M1..M8 scan. Logging inside the
             # channel loop exposed a mid-scan snapshot and made later channels
@@ -467,11 +484,12 @@ class Startup_O2_Span_Air_Calibration:
             port = global_setting.get_setting("port", None)
             if port is None:
                 raise RuntimeError("未选择串口，无法执行O2 Span校准")
-            target_points = self._target_points()
+            active_channels = self._get_active_channels()
+            m1_board = global_setting.get_setting(BOARD_KEY) if 0 in active_channels else None
+            target_points = M1_O2_POINTS if m1_board is not None else self._target_points()
             sample_interval = self._sample_interval()
             span_value = self._span_value()
             self._send_span_values(span_value)
-            active_channels = self._get_active_channels()
             if not active_channels:
                 raise RuntimeError("未配置已启用笼位，无法执行O2 Span校准")
             self._active_channels = tuple(active_channels)
@@ -494,16 +512,25 @@ class Startup_O2_Span_Air_Calibration:
             )
 
             if not span_path_prepared:
+                if m1_board is not None:
+                    m1_board.begin_calibration(reduce_flow=True)
                 self._set_coil(4, 9, True, "切换ZOS校准采样状态")
+                if m1_board is not None:
+                    m1_board.switch_to_calibration_gas()
                 self._set_coil(3, 2, True, "开启UGC Span标准气")
                 self._set_coil(3, 0, False, "关闭UGC空气阀")
                 self._set_coil(3, 1, False, "关闭UGC N2阀")
             else:
+                if m1_board is not None and not m1_board.calibration_active:
+                    m1_board.begin_calibration(reduce_flow=True)
+                    m1_board.switch_to_calibration_gas()
                 self._send_text("复用CO2 Span阶段已稳定的气路，不重复切阀")
             self._emit_calibration_time("set_start_span_calibration_time")
             if not span_path_prepared:
                 self._wait_for_gas_flush("Span", self.SPAN_PURGE_SECONDS)
-            self._sample_phase("span", target_points, sample_interval)
+            self._sample_phase("span", target_points, sample_interval, m1_board=m1_board)
+            if m1_board is not None:
+                m1_board.finish_calibration()
             self._emit_calibration_time("set_stop_span_calibration_time")
 
             status = self._handler.get_status()

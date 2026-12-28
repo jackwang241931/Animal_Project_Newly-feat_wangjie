@@ -3834,6 +3834,19 @@ def start_standalone_calibration(data):
 
     try:
         controller = UFC_UGC_ZOS_index()
+        gas_config = global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {}
+        parallel_config = gas_config.get("PARALLEL_M1", {})
+        parallel_enabled = str(parallel_config.get("enabled", "false")).strip().lower() in {
+            "true", "1", "yes", "on",
+        }
+        settings = global_setting.get_setting("experiment_setting", None)
+        board = None
+        if parallel_enabled and 1 in selected_cage_ids(settings):
+            board = ParallelM1Board(
+                m1_flow_target(gas_config),
+                lambda message: _send_main_window_status("gap_system_running_state", message),
+            )
+        global_setting.set_setting(BOARD_KEY, board)
         result = controller.reserve_standalone_calibration(kind)
     except Exception as exc:
         logger.exception(f"启动独立校准{label}失败")

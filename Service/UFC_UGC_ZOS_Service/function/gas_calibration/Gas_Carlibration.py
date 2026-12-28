@@ -17,6 +17,9 @@ from Service.UFC_UGC_ZOS_Service.function.calibration_channels import (
 from Service.UFC_UGC_ZOS_Service.function.gas_calibration.co2_post_command_monitor import (
     observe_co2_after_command,
 )
+from Service.UFC_UGC_ZOS_Service.function.gas_calibration.parallel_m1_calibration import (
+    M1Co2Calibration,
+)
 
 
 from public.config_class.global_setting import global_setting
@@ -24,6 +27,7 @@ from public.entity.MyQThread import MyQThread
 from public.entity.enum.Public_Enum import GapSystem_Running_Type
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Modbus.Modbus_Type import Others_Tables
+from public.function.Modbus.parallel_m1 import BOARD_KEY
 from public.function.Monitor_data_storage.DataStorage import store_data_with_result
 
 from public.function.promise.AsyPromise import AsyPromise
@@ -1743,6 +1747,8 @@ def _observe_co2_after_calibration_ack(self, resolve, reject, port, phase):
         }
         self.send_thread.send_message = self.send_message
         response, _ = self.send_thread.Send_no_promise()
+        if channel == 0:
+            _sample_parallel_m1_co2(self)
         if not isinstance(response, dict):
             return None
         for item in response.get("data", ()):
@@ -1947,6 +1953,8 @@ def _patched_zero_cyclic_sampling_of_ugc_carbon_sensor(self, resolve, reject, po
             all_stable = True
             break
 
+        if 0 not in pending_channels:
+            _sample_parallel_m1_co2(self, read_old_m1=True)
         for channel in pending_channels:
             if self.is_STOP:
                 reject()
@@ -1963,6 +1971,8 @@ def _patched_zero_cyclic_sampling_of_ugc_carbon_sensor(self, resolve, reject, po
             self.send_thread.send_message = self.send_message
 
             carbon_data, _ = self.send_thread.Send_no_promise()
+            if channel == 0:
+                _sample_parallel_m1_co2(self)
             now_carbon_values = [item['value'] for item in carbon_data['data'] if "CO2" in item['desc']]
             now_carbon_value = now_carbon_values[0] if now_carbon_values else None
             if now_carbon_value is None:
@@ -2152,6 +2162,8 @@ def _patched_range_cyclic_sampling_of_ugc_carbon_sensor(self, resolve, reject, p
             all_stable = True
             break
 
+        if 0 not in pending_channels:
+            _sample_parallel_m1_co2(self, read_old_m1=True)
         for channel in pending_channels:
             if self.is_STOP:
                 reject()
@@ -2168,6 +2180,8 @@ def _patched_range_cyclic_sampling_of_ugc_carbon_sensor(self, resolve, reject, p
             self.send_thread.send_message = self.send_message
 
             carbon_data, _ = self.send_thread.Send_no_promise()
+            if channel == 0:
+                _sample_parallel_m1_co2(self)
             if not carbon_data or 'data' not in carbon_data:
                 channels_stable_start[channel] = None
                 channels_data[channel] = []
@@ -2545,6 +2559,7 @@ def _patched_wait_one_minute_for_zero_v2(
     reject,
     step_desc,
     wait_seconds=None,
+    observe=None,
 ):
     def stop_requested():
         return bool(
@@ -2579,6 +2594,8 @@ def _patched_wait_one_minute_for_zero_v2(
         # Keep one progress line per configured interval, but poll the stop
         # request frequently so experiment shutdown cancels calibration first.
         interval_end = time.monotonic() + wait_time_delay
+        if observe is not None:
+            observe()
         while time.monotonic() < interval_end:
             if stop_requested():
                 reject("stop")
@@ -2740,10 +2757,93 @@ def _patched_span_finalize_flow_v3(self, resolve, reject, port):
     )
 
 
+def _begin_parallel_m1_co2(worker, phase):
+    worker.parallel_m1_co2 = None
+    board = global_setting.get_setting(BOARD_KEY)
+    if board is None or 0 not in get_enabled_calibration_channels():
+        return
+    worker.parallel_m1_co2 = M1Co2Calibration(
+        board, phase, lambda: _is_calibration_stop_requested(worker),
+    )
+    board.begin_calibration(reduce_flow=True)
+
+
+def _sample_parallel_m1_co2(worker, *, read_old_m1=False):
+    stage = getattr(worker, "parallel_m1_co2", None)
+    if stage is None or stage.status != "等待采样":
+        return
+    if read_old_m1 and not _is_calibration_stop_requested(worker):
+        # The old stability loop can skip M1 once it is stable. Keep the
+        # read-only M1 → 05-01 sequence for remaining new-board samples.
+        worker.send_thread.send_message = {
+            "port": worker.port,
+            "data": number_util.set_int_to_4_bytes_list("00000005"),
+            "slave_id": "3",
+            "function_code": "4",
+            "timeout": 1,
+        }
+        worker.send_thread.Send_no_promise()
+    stage.sample()
+
+
+def _enter_parallel_m1_co2_gas(worker):
+    if worker.parallel_m1_co2 is not None:
+        worker.parallel_m1_co2.board.switch_to_calibration_gas()
+
+
+def _set_parallel_m1_co2_standard(worker):
+    if worker.parallel_m1_co2 is not None:
+        worker.parallel_m1_co2.set_standard(worker.ugc_span_target_co2_ppm)
+
+
+def _observe_parallel_m1_span_purge(worker):
+    stage = worker.parallel_m1_co2
+    if stage is not None:
+        value = stage.observe_purge()
+        if value is not None:
+            logger.debug(f"05-01 CO₂ Span置换中，气压补偿后={value} ppm")
+
+
+def _finish_parallel_m1_co2(worker, *, failed=False):
+    stage = getattr(worker, "parallel_m1_co2", None)
+    if stage is None:
+        return
+    if failed:
+        stage.abort()
+    else:
+        interval = global_setting.get_setting("UFC_UGC_ZOS_config")["Calibration"].get(
+            "calibration_sample_interval", 1
+        )
+        stage.finish_sampling(
+            float(interval), lambda: _sample_parallel_m1_co2(worker, read_old_m1=True),
+        )
+    keep_span = stage.phase == "span" and getattr(worker, "keep_parallel_m1_span_path", False)
+    if failed or not keep_span:
+        stage.board.finish_calibration()
+    worker.parallel_m1_co2 = None
+
+
+def _fail_parallel_m1_co2_worker(worker, error):
+    try:
+        _finish_parallel_m1_co2(worker, failed=True)
+    except Exception as cleanup_error:
+        logger.exception("05-01 CO₂校准收尾失败")
+        error = f"{error}；{cleanup_error}"
+    finally:
+        worker.parallel_m1_co2 = None
+    worker.fail_calibration(error)
+
+
 def _patched_zero_dosomething_v2(self):
+    self.parallel_m1_co2 = None
     self.ufc_started_by_calibration = False
     self.defer_zos_close_until_finalize = True
     if getattr(self, "co2_only_mode", False):
+        try:
+            _begin_parallel_m1_co2(self, "zero")
+        except Exception as exc:
+            _fail_parallel_m1_co2_worker(self, exc)
+            return
         calibration_config = global_setting.get_setting(
             "UFC_UGC_ZOS_config", {}
         ).get("Calibration", {})
@@ -2761,6 +2861,8 @@ def _patched_zero_dosomething_v2(self):
         ).then(
             lambda _: AsyPromise(self.open_zos_zero_or_span_valve, port=self.port)
         ).then(
+            lambda _: _enter_parallel_m1_co2_gas(self)
+        ).then(
             lambda _: AsyPromise(self.start_ufc_if_needed_for_zero, port=self.port)
         ).then(
             lambda _: AsyPromise(self.open_gas_pump_and_flow_for_zero, port=self.port)
@@ -2773,10 +2875,12 @@ def _patched_zero_dosomething_v2(self):
         ).then(
             lambda _: AsyPromise(self.cyclic_sampling_of_ugc_carbon_sensor, port=self.port)
         ).then(
+            lambda _: _finish_parallel_m1_co2(self)
+        ).then(
             lambda _: AsyPromise(self.zero_finalize_flow, port=self.port)
         ).then(
             lambda _: self.stop()
-        ).catch(self.fail_calibration)
+        ).catch(lambda error: _fail_parallel_m1_co2_worker(self, error))
         return
 
     AsyPromise(self.open_ugc_zero_or_span_valve, port=self.port).then(
@@ -2797,9 +2901,15 @@ def _patched_zero_dosomething_v2(self):
         lambda _: self.stop()
     ).catch(self.fail_calibration)
 def _patched_range_dosomething_v2(self):
+    self.parallel_m1_co2 = None
     self.ufc_started_by_calibration = False
     self.defer_zos_close_until_finalize = True
     if getattr(self, "co2_only_mode", False):
+        try:
+            _begin_parallel_m1_co2(self, "span")
+        except Exception as exc:
+            _fail_parallel_m1_co2_worker(self, exc)
+            return
         calibration_config = global_setting.get_setting(
             "UFC_UGC_ZOS_config", {}
         ).get("Calibration", {})
@@ -2817,20 +2927,27 @@ def _patched_range_dosomething_v2(self):
                 self, resolve, reject, self.port
             )
         ).then(
+            lambda _: _enter_parallel_m1_co2_gas(self)
+        ).then(
             lambda _: AsyPromise(self.set_ugc_standard_gas_co2, port=self.port)
+        ).then(
+            lambda _: _set_parallel_m1_co2_standard(self)
         ).then(
             lambda _: AsyPromise(
                 self.wait_one_minute_for_zero,
                 step_desc="等待CO2 Span气体置换",
                 wait_seconds=co2_span_purge_time,
+                observe=lambda: _observe_parallel_m1_span_purge(self),
             )
         ).then(
             lambda _: AsyPromise(self.cyclic_sampling_of_ugc_carbon_sensor, port=self.port)
         ).then(
+            lambda _: _finish_parallel_m1_co2(self)
+        ).then(
             lambda _: AsyPromise(self.span_finalize_flow, port=self.port)
         ).then(
             lambda _: self.stop()
-        ).catch(self.fail_calibration)
+        ).catch(lambda error: _fail_parallel_m1_co2_worker(self, error))
         return
 
     AsyPromise(self.open_ugc_zero_or_span_valve, port=self.port).then(
