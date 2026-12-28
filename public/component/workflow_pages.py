@@ -1098,13 +1098,19 @@ class ExperimentControlPage(_BaseWorkflowPage):
             finally:
                 slider.blockSignals(False)
 
-    def _open_calibration_details(self, calibration_type: str | None) -> bool:
+    def _open_calibration_details(
+        self, calibration_type: str | None, *, new_standalone_run: bool = False,
+    ) -> bool:
         show_details = getattr(self.main_window, "show_calibration_windows", None)
         if not callable(show_details):
             self.operation_hint.setText("校准详情窗口不可用。")
             return False
         try:
-            show_details({"type": calibration_type, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+            show_details({
+                "type": calibration_type,
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "new_standalone_run": new_standalone_run,
+            })
         except Exception as error:
             self.operation_hint.setText(f"打开校准详情失败：{error}")
             return False
@@ -1162,7 +1168,7 @@ class ExperimentControlPage(_BaseWorkflowPage):
                 QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
-        if not self._open_calibration_details(f"standalone_{kind}"):
+        if not self._open_calibration_details(f"standalone_{kind}", new_standalone_run=True):
             return
         # The GUI queue reader uses this flag to mirror every gas-path message
         # into both the calibration details and the P3 runtime log, including

@@ -4054,7 +4054,7 @@ class MainWindow_Index(ThemedWindow):
         QTimer.singleShot(3100, self.status_bar.update_status)
 
     def _reset_calibration_detail_state(self, mode="none"):
-        """Start a new experiment with a clean, route-specific calibration view."""
+        """Clear the previous run's calibration details."""
         self.release_calibration_windows()
         self.calibration_detail_log_buffer.clear()
         self.calibration_detail_status_text = None
@@ -4166,6 +4166,9 @@ class MainWindow_Index(ThemedWindow):
             ExperimentRunState.STOP_FAILED,
         }:
             return
+        if data and data.get("new_standalone_run"):
+            self._reset_calibration_detail_state()
+            self.calibration_detail_status_text = "设备启动中"
         self.init__calibration_windows()
         if data:
             match data.get("type",''):

@@ -920,6 +920,68 @@ class StartupCompletionContractTests(unittest.TestCase):
         self.assertIsNone(fake.calibration_detail_status_text)
         self.assertEqual(fake._experiment_calibration_mode, "none")
 
+    def test_new_standalone_calibration_clears_details_but_reopening_preserves_them(self):
+        path = PROJECT_ROOT / "index" / "MainWindow_index.py"
+        states = SimpleNamespace(IDLE="idle", STOPPING="stopping", STOPPED="stopped", STOP_FAILED="stop_failed")
+        methods = [
+            _class_method(path, "MainWindow_Index", name)
+            for name in (
+                "_reset_calibration_detail_state",
+                "restore_calibration_detail_window_state",
+                "show_calibration_windows",
+            )
+        ]
+        namespace = {
+            "ExperimentRunState": states,
+            "global_setting": SimpleNamespace(get_setting=lambda _key, default: default),
+        }
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"), namespace)
+
+        window = SimpleNamespace(
+            workflow_run_state=states.IDLE,
+            calibration_detail_log_buffer=[("上轮日志", True)],
+            calibration_detail_status_text="Air空气校准失败",
+            _active_calibration_channels=set(),
+            calibration_details_windows=Mock(),
+        )
+        old_dialog = window.calibration_details_windows
+
+        def release():
+            window.calibration_details_windows = None
+
+        def initialize():
+            if window.calibration_details_windows is None:
+                window.calibration_details_windows = Mock()
+                namespace["restore_calibration_detail_window_state"](window)
+
+        window.release_calibration_windows = Mock(side_effect=release)
+        window.init__calibration_windows = initialize
+        window._reset_calibration_detail_state = lambda: namespace["_reset_calibration_detail_state"](window)
+        show_details = namespace["show_calibration_windows"]
+
+        show_details(window, {"type": "standalone_air_o2_co2", "new_standalone_run": True})
+        self.assertEqual(window.calibration_detail_log_buffer, [])
+        new_dialog = window.calibration_details_windows
+        self.assertIsNot(new_dialog, old_dialog)
+        new_dialog.updateStatus.assert_called_once_with("设备启动中", log_event=False)
+        new_dialog.addLog.assert_not_called()
+
+        window.calibration_detail_log_buffer.append(("本轮日志", True))
+        window.calibration_detail_status_text = "Air空气校准"
+        new_dialog.addLog("本轮日志", has_time=True)
+        new_dialog.updateStatus("Air空气校准")
+        new_dialog.close()
+        show_details(window, {"type": None})
+        self.assertIs(window.calibration_details_windows, new_dialog)
+
+        # Also restore current-round details if the window needs recreating.
+        window.calibration_details_windows = None
+        show_details(window, {"type": None})
+        window.calibration_details_windows.addLog.assert_called_once_with("本轮日志", has_time=True)
+        window.calibration_details_windows.updateStatus.assert_called_once_with("Air空气校准", log_event=False)
+        self.assertEqual(window.calibration_detail_log_buffer, [("本轮日志", True)])
+        window.release_calibration_windows.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
