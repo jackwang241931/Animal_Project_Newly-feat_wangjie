@@ -62,9 +62,8 @@ from public.function.weight.weight_window_assembler import (
     WeightWindowAssembler,
 )
 from public.util.cage_light_state_util import (
-    build_cage_light_commands,
-    build_cage_light_state_change_commands,
-    force_save_cage_lights_off,
+    apply_cage_rgb_light,
+    build_cage_rgb_light_command,
     save_cage_light_state,
 )
 from public.util.experiment_module_selection import (
@@ -77,7 +76,7 @@ from public.util.custom_data_file_util import custom_data_file_util
 from public.util.number_util import number_util
 from public.util.string_util import String_util
 from public.util.time_util import time_util
-from public.util.lighting_schedule import normalize_lighting_schedule, resolve_lighting_state
+from public.util.lighting_schedule import LIGHTS_OFF_CHANNELS, normalize_lighting_schedule, resolve_lighting_state
 
 # 全局变量
 # 实现主线程发一整轮消息，当从线程响应完全部的消息后，主线程在发一整轮消息
@@ -1000,6 +999,17 @@ def _send_main_window_status(title, data):
 
 
 
+def _check_rgb_light_request(command):
+    cancelled = command.get("rgb_cancelled")
+    deadline = command.get("rgb_deadline")
+    if callable(cancelled) and cancelled():
+        raise RuntimeError("RGB 灯光操作已取消")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise RuntimeError("RGB 灯光操作等待超时")
+    if command["port"] != global_setting.get_setting("port", None):
+        raise RuntimeError("串口已切换")
+
+
 def _send_cage_control_response(send_message, send_state, response_hex=None, detail=None):
     """Publish the real device result for a P3 cage-control command."""
     if not isinstance(send_message, dict) or not send_message.get("cage_control"):
@@ -1486,10 +1496,13 @@ class read_queue_data_Thread(MyQThread):
                                 raise ValueError("笼子未启用，或对应测量模块未启用")
                             if self.send_thread is None or not self.send_thread.isRunning():
                                 raise RuntimeError("串口发送线程未运行")
-                            command = build_cage_control_command(
-                                cage_number, control, request.get("value"),
-                                global_setting.get_setting("port", None),
-                            )
+                            port = global_setting.get_setting("port", None)
+                            if control == "light_rgb":
+                                command = build_cage_rgb_light_command(cage_number, request.get("value"), port)
+                                command["cage_control"] = True
+                                command["rgb_deadline"] = time.monotonic() + LIGHTING_COMMAND_RESULT_TIMEOUT_SECONDS
+                            else:
+                                command = build_cage_control_command(cage_number, control, request.get("value"), port)
                             command.update({
                                 "cage_control_name": control,
                                 "cage_control_value": request.get("value"),
@@ -2234,7 +2247,22 @@ class Send_thread(MyQThread):
 
                             logger.debug(f"{self.name}接收到查询报文。正在发送查询报文：{send_message}")
                             is_write_only = bool(send_message.get('write_only', False))
-                            if send_message.get("flow_control_raw"):
+                            is_rgb_light = "rgb_light_channels" in send_message
+                            if is_rgb_light:
+                                response = apply_cage_rgb_light(
+                                    self.modbus, send_message,
+                                    check=lambda: _check_rgb_light_request(send_message),
+                                )
+                                response_hex, send_state, return_data = response.hex(), True, {}
+                                if send_message.get("cage_control"):
+                                    channels = send_message["rgb_light_channels"]
+                                    try:
+                                        save_cage_light_state(
+                                            [send_message["mouse_cage_number"]], channels,
+                                        )
+                                    except OSError as error:
+                                        logger.warning(f"RGB 灯光已确认，保存本地状态失败：{error}")
+                            elif send_message.get("flow_control_raw"):
                                 response, response_hex, send_state, return_data = _send_flow_command_now(self.modbus, send_message)
                             elif is_write_only:
                                 response, response_hex, send_state, return_data = (
@@ -2255,7 +2283,7 @@ class Send_thread(MyQThread):
                             final_return_data = response_return_data
                             # 响应报文是正确的，即发送状态时正确的 进行解析响应报文
                             parser_message=""
-                            if send_state and not is_write_only and not send_message.get("flow_control_raw"):
+                            if send_state and not is_write_only and not is_rgb_light and not send_message.get("flow_control_raw"):
                                 return_data, parser_message = self.modbus.parse_response(response=response,
                                                                                          response_hex=response.hex(),
                                                                                          send_state=True,
@@ -2850,7 +2878,6 @@ class LightingScheduleThread(QThread):
         self._running = True
         self._force_apply = True
         self._last_signature = None
-        self._applied_states = {}
 
     def set_schedule(self, schedule, apply_now=False):
         with self._lock:
@@ -2877,12 +2904,7 @@ class LightingScheduleThread(QThread):
             try:
                 state = resolve_lighting_state(schedule, datetime.now())
                 if state is not None:
-                    signature = (
-                        state["stage_key"],
-                        state["power"],
-                        state["color_temperature"],
-                        state["brightness"],
-                    )
+                    signature = (state["stage_key"], state["rgb_channels"])
                     if force_apply or signature != self._last_signature:
                         # A partial device failure is considered handled for
                         # this stage after its bounded retries.  Do not retry
@@ -2901,48 +2923,26 @@ class LightingScheduleThread(QThread):
         if getattr(self._sender, "modbus", None) is None:
             logger.warning("lighting schedule waiting: modbus unavailable")
             return False
-        target_state = {
-            "power": bool(state["power"]),
-            "color_temperature": int(state["color_temperature"]),
-            "brightness": int(state["brightness"]),
-        }
+        rgb_channels = state["rgb_channels"]
         attempted_sends = 0
         successful_cages = []
         failed_cages = []
         for cage in self._cages:
-            commands = build_cage_light_state_change_commands(
-                cage,
-                state["power"],
-                state["color_temperature"],
-                state["brightness"],
-                port=global_setting.get_setting("port", None),
-                previous_state=self._applied_states.get(cage),
-            )
-            cage_success = True
-            for command in commands:
-                command_success, attempts = self._send_command_with_retry(cage, command)
-                attempted_sends += attempts
-                if not command_success:
-                    cage_success = False
-                    break
+            port = global_setting.get_setting("port", None)
+            command = build_cage_rgb_light_command(cage, rgb_channels, port)
+            cage_success, attempts = self._send_command_with_retry(cage, command)
+            attempted_sends += attempts
             if cage_success:
-                self._applied_states[cage] = dict(target_state)
-                save_cage_light_state(
-                    [cage],
-                    state["power"],
-                    state["color_temperature"],
-                    state["brightness"],
-                )
+                try:
+                    save_cage_light_state([cage], rgb_channels)
+                except OSError as error:
+                    logger.warning(f"CH{cage:02d} RGB 灯光已确认，保存本地状态失败：{error}")
                 successful_cages.append(cage)
             else:
-                # Some earlier steps may already have reached the hardware;
-                # mark it unknown so the next stage sends a complete sequence.
-                self._applied_states.pop(cage, None)
                 failed_cages.append(cage)
         logger.info(
             "lighting schedule applied: "
-            f"stage={state['stage_key']}, cages={self._cages}, power={state['power']}, "
-            f"color_temperature={state['color_temperature']}, brightness={state['brightness']}, "
+            f"stage={state['stage_key']}, cages={self._cages}, rgb_channels={rgb_channels}, "
             f"successful_cages={successful_cages}, failed_cages={failed_cages}, "
             f"attempted_sends={attempted_sends}"
         )
@@ -2955,14 +2955,14 @@ class LightingScheduleThread(QThread):
                 return False, attempt - 1
             result_queue = queue.Queue(maxsize=1)
             queued_command = dict(command)
-            queued_command["data"] = list(command.get("data", []))
             queued_command["_internal_result_queue"] = result_queue
+            deadline = time.monotonic() + LIGHTING_COMMAND_RESULT_TIMEOUT_SECONDS
+            queued_command.update(rgb_deadline=deadline, rgb_cancelled=self.isInterruptionRequested)
             self._sender.add_message(
                 message={"message": queued_command},
                 urgent=True,
                 origin="lighting_schedule",
             )
-            deadline = time.monotonic() + LIGHTING_COMMAND_RESULT_TIMEOUT_SECONDS
             result = None
             while not self.isInterruptionRequested():
                 remaining = deadline - time.monotonic()
@@ -4028,21 +4028,7 @@ def _get_reference_mouse_cage_number():
 def _get_opened_mouse_cages_for_light_off():
     return _parse_mouse_cage_numbers(global_setting.get_setting("mouse_cages", None))
 
-def _build_light_off_message(mouse_cage_number):
-    command = build_cage_light_commands(
-        mouse_cage_number,
-        power=False,
-        port=global_setting.get_setting("port", None),
-    )[0]
-    command["switch_step"] = "shutdown_light_off"
-    return command
-
-def _send_opened_mouse_cages_light_off(wait_seconds=None, cages=None):
-    global send_thread
-    if cages is None:
-        cages = _get_opened_mouse_cages_for_light_off()
-    else:
-        cages = _parse_mouse_cage_numbers(cages)
+def _send_opened_mouse_cages_light_off(cages):
     if not cages:
         logger.warning("shutdown light off skipped: no opened mouse cages found")
         return []
@@ -4050,23 +4036,28 @@ def _send_opened_mouse_cages_light_off(wait_seconds=None, cages=None):
         logger.warning(f"shutdown light off skipped: send_thread unavailable, cages={cages}")
         return []
 
-    queued_cages = []
+    confirmed_cages = []
+    port = global_setting.get_setting("port", None)
     for cage in cages:
-        command = _build_light_off_message(cage)
+        result_queue = queue.Queue(maxsize=1)
+        command = build_cage_rgb_light_command(cage, LIGHTS_OFF_CHANNELS, port)
+        command.update(
+            _internal_result_queue=result_queue,
+            rgb_deadline=time.monotonic() + LIGHTING_COMMAND_RESULT_TIMEOUT_SECONDS,
+        )
         send_thread.add_message(
-            message={'message': command},
-            urgent=True,
-            origin="monitor_data_stop"
+            message={"message": command}, urgent=True, origin="monitor_data_stop",
         )
-        queued_cages.append(cage)
-        logger.info(
-            f"shutdown light off queued: cage={cage}, slave_id={command['slave_id']}, data={command['data']}"
-        )
-
-    if wait_seconds is None:
-        wait_seconds = min(3.0, 0.25 * len(cages) + 0.5)
-    time.sleep(wait_seconds)
-    return queued_cages
+        try:
+            result = result_queue.get(timeout=LIGHTING_COMMAND_RESULT_TIMEOUT_SECONDS)
+        except queue.Empty:
+            logger.warning(f"CH{cage:02d} RGB 关灯回执超时")
+            continue
+        if result.get("success"):
+            confirmed_cages.append(cage)
+        else:
+            logger.warning(f"CH{cage:02d} RGB 关灯未确认：{result.get('detail')}")
+    return confirmed_cages
 
 
 def _force_shutdown_lights_off_and_sync_state():
@@ -4080,19 +4071,18 @@ def _force_shutdown_lights_off_and_sync_state():
         return
     _shutdown_lights_off_done = True
 
-    queued_cages = []
-    try:
-        queued_cages = _send_opened_mouse_cages_light_off(cages=cages)
-    except Exception as e:
-        logger.error(f"shutdown light off send failed: {e}")
-
-    try:
-        saved_cages = force_save_cage_lights_off(cages)
-        logger.info(
-            f"shutdown light off completed: cages={cages}, queued={queued_cages}, saved={saved_cages}"
-        )
-    except Exception as e:
-        logger.error(f"shutdown light state sync failed: {e}")
+    setting = global_setting.get_setting("experiment_setting", None)
+    if setting is not None:
+        enabled = set(enabled_cages_for_module(setting, "environment"))
+        cages = [cage for cage in cages if cage in enabled]
+    if not cages:
+        return
+    confirmed_cages = _send_opened_mouse_cages_light_off(cages)
+    save_cage_light_state(confirmed_cages, LIGHTS_OFF_CHANNELS)
+    missing = sorted(set(cages) - set(confirmed_cages))
+    if missing:
+        channels = "、".join(f"CH{cage:02d}" for cage in missing)
+        raise RuntimeError(f"{channels} RGB 关灯未确认")
 
 
 def _force_shutdown_food_trough_current_off():

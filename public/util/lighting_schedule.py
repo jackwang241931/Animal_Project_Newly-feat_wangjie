@@ -6,8 +6,7 @@ STAGE_MODE = "stage"
 MIN_LIGHT_LEVEL = 1
 MAX_LIGHT_LEVEL = 9
 
-# ENM's existing 1-9 color presets.  The value is the protocol value written
-# to the light module; the label is only for the configuration UI.
+# Stable preset IDs used in experiment templates.
 LIGHTING_COLOR_PRESETS = (
     (1, "红光（R）"),
     (2, "橙光（R+G/2）"),
@@ -19,6 +18,50 @@ LIGHTING_COLOR_PRESETS = (
     (8, "冷光（C）"),
     (9, "中性光（W+C）"),
 )
+
+# Order matches the new lamp's R, G, B, warm white and cool white registers.
+LIGHTING_PRESET_CHANNELS = {
+    1: (255, 0, 0, 0, 0),
+    2: (255, 128, 0, 0, 0),
+    3: (255, 255, 0, 0, 0),
+    4: (0, 255, 0, 0, 0),
+    5: (0, 0, 255, 0, 0),
+    6: (255, 0, 255, 0, 0),
+    7: (0, 0, 0, 255, 0),
+    8: (0, 0, 0, 0, 255),
+    9: (0, 0, 0, 255, 255),
+}
+LIGHTS_OFF_CHANNELS = (0, 0, 0, 0, 0)
+
+
+def validate_light_channels(values, *, count=5):
+    if (
+        not isinstance(values, (list, tuple))
+        or len(values) != count
+        or any(type(value) is not int or not 0 <= value <= 255 for value in values)
+    ):
+        raise ValueError(f"需要输入 {count} 个 0～255 的整数")
+    return tuple(values)
+
+
+def lighting_preview_color(channels):
+    red, green, blue, warm, cool = validate_light_channels(channels)
+    # The independent white emitters are represented by approximate RGB swatches.
+    rgb = tuple(
+        min(255, primary + round(warm * warm_weight / 255 + cool * cool_weight / 255))
+        for primary, warm_weight, cool_weight in zip(
+            (red, green, blue), (255, 196, 125), (200, 224, 255),
+        )
+    )
+    return "#" + "".join(f"{value:02X}" for value in rgb)
+
+
+def resolve_light_channels(stage):
+    if "custom_rgb" in stage:
+        return (*validate_light_channels(stage["custom_rgb"], count=3), 0, 0)
+    if "preset_channels" in stage:
+        return validate_light_channels(stage["preset_channels"])
+    return LIGHTING_PRESET_CHANNELS[_clamp_level(stage.get("color_temperature"), 7)]
 
 
 def default_lighting_schedule():
@@ -37,14 +80,12 @@ def default_lighting_schedule():
                 "time": "07:00",
                 "power": True,
                 "color_temperature": 7,
-                "brightness": 7,
                 "duration_minutes": 720,
             },
             {
                 "time": "19:00",
                 "power": False,
                 "color_temperature": 7,
-                "brightness": 0,
                 "duration_minutes": 720,
             },
         ],
@@ -74,9 +115,25 @@ def normalize_lighting_schedule(schedule):
                 "time": _normalize_time(raw_stage.get("time"), f"{index * 12 % 24:02d}:00"),
                 "power": power,
                 "color_temperature": _clamp_level(raw_stage.get("color_temperature"), 7),
-                "brightness": _clamp_level(raw_stage.get("brightness"), 7) if power else 0,
                 "duration_minutes": max(1, _safe_int(raw_stage.get("duration_minutes"), 60)),
             }
+            try:
+                if "custom_rgb" in raw_stage:
+                    stage["custom_rgb"] = list(validate_light_channels(raw_stage["custom_rgb"], count=3))
+            except ValueError:
+                pass
+            if "preset_channels" in raw_stage:
+                try:
+                    stage["preset_channels"] = list(validate_light_channels(raw_stage["preset_channels"]))
+                except ValueError:
+                    pass
+            elif "brightness" in raw_stage and raw_stage.get("rgb_full_preset") is not True:
+                # Convert the intensity in saved plans to RGB register values.
+                level = _clamp_level(raw_stage.get("brightness") or 7, 7)
+                preset = LIGHTING_PRESET_CHANNELS[stage["color_temperature"]]
+                stage["preset_channels"] = [
+                    round(value * level / MAX_LIGHT_LEVEL) for value in preset
+                ]
             stages.append(stage)
         if stages:
             normalized["stages"] = stages
@@ -121,14 +178,11 @@ def resolve_lighting_state(schedule, now=None):
             return None
         stage, previous, elapsed_seconds, stage_key = resolved
 
-    state = {
-        "power": bool(stage["power"]),
-        "color_temperature": stage["color_temperature"],
-        "brightness": stage["brightness"] if stage["power"] else 0,
-        "transitioning": False,
+    return {
+        "power": stage["power"],
+        "stage_key": stage_key,
+        "rgb_channels": resolve_light_channels(stage) if stage["power"] else LIGHTS_OFF_CHANNELS,
     }
-    state["stage_key"] = stage_key
-    return state
 
 
 def next_lighting_change(schedule, now=None):

@@ -8,100 +8,83 @@ from loguru import logger
 
 from public.util.time_util import time_util
 from public.function.Modbus.Modbus_Type import Modbus_Slave_Ids
+from public.util.lighting_schedule import validate_light_channels
 
 
 CAGE_CONFIG_DIR = Path.home() / ".mouse_experiment_config" / "cage_configs"
-LIGHT_MODULE = "ENM"
-LIGHT_CONFIG_KEY = "config_0_value_1"
 
 
-def build_cage_light_commands(cage_number, power, color_temperature=7, brightness=7, port=None):
-    """Build ENM commands used by manual, scheduled and shutdown light control."""
-    cage_number = int(cage_number)
-    slave_id = format(int(Modbus_Slave_Ids.ENM.value["address"]) + 16 * cage_number, "02X")
-    common = {
+def build_cage_rgb_light_command(cage_number, channels, port=None):
+    cage = int(cage_number)
+    if not 1 <= cage <= 8:
+        raise ValueError("RGB 灯带笼号必须在 1～8 之间")
+    if not port:
+        raise ValueError("请先确认串口")
+    slave_id = int(Modbus_Slave_Ids.ENM.value["address"]) + 16 * cage
+    return {
         "port": port,
-        "slave_id": slave_id,
-        "timeout": 0,
+        "slave_id": f"{slave_id:02X}",
+        "mouse_cage_number": cage,
+        "rgb_light_channels": validate_light_channels(channels),
+        "switch_step": "light_rgb",
         "no_response": True,
-        "module_type": "ENM",
     }
-    if not power:
-        return [{
-            **common,
-            "data": ["00", "01", "00", "00"],
-            "function_code": "05",
-            "switch_step": "light_off",
-        }]
 
-    color_temperature = max(1, min(9, int(color_temperature)))
-    brightness = max(1, min(9, int(brightness)))
-    return [
-        {
-            **common,
-            "data": ["00", "01", "00", f"{color_temperature:02X}"],
-            "function_code": "06",
-            "switch_step": "light_color_temperature",
-        },
-        {
-            **common,
-            "data": ["00", "02", "00", f"{brightness:02X}"],
-            "function_code": "06",
-            "switch_step": "light_brightness",
-        },
-        {
-            **common,
-            "data": ["00", "01", "FF", "00"],
-            "function_code": "05",
-            "switch_step": "light_on",
-        },
+
+def apply_cage_rgb_light(modbus, command, check=None):
+    """Confirm the six-word protocol before writing any color registers."""
+    slave = command["slave_id"]
+    slave_byte = int(slave, 16)
+    target = validate_light_channels(command["rgb_light_channels"])
+
+    def request(function, payload):
+        if check is not None:
+            check()
+        response, _, ok, _ = modbus.send_command(
+            slave_id=slave,
+            function_code=f"{function:02X}",
+            data_hex_list=[f"{value:02X}" for value in payload],
+            is_parse_response=False,
+        )
+        return response if ok and response else b""
+
+    def read_channels(detail):
+        frame = request(0x03, b"\x00\x00\x00\x06")
+        if (
+            len(frame) != 17
+            or frame[:3] != bytes((slave_byte, 0x03, 12))
+            or modbus.calculate_crc(frame[:-2]) != frame[-2:]
+            or any(frame[3:15:2])
+        ):
+            raise RuntimeError(detail)
+        return tuple(frame[4:14:2]), frame
+
+    current, frame = read_channels("设备未返回有效的 RGB 六寄存器数据，未写入颜色")
+    if current == target:
+        return frame
+
+    # Clear disabled emitters before raising others, particularly white emitters
+    # when switching from white to a pure RGB color.
+    changes = [
+        (register, old, new)
+        for register, (old, new) in enumerate(zip(current, target), 1)
+        if old != new
     ]
+    changes.sort(key=lambda change: change[2] > change[1])
+    for register, _, value in changes:
+        payload = bytes((0, register, 0, value))
+        prefix = bytes((slave_byte, 0x06)) + payload
+        if request(0x06, payload) != prefix + modbus.calculate_crc(prefix):
+            raise RuntimeError(f"RGB 寄存器 0x{register:04X} 写入未确认")
+
+    applied, frame = read_channels("RGB 写入后的读回未确认")
+    if applied != target:
+        raise RuntimeError("RGB 灯带读回值与目标颜色不一致")
+    return frame
 
 
-def build_cage_light_state_change_commands(
-    cage_number,
-    power,
-    color_temperature=7,
-    brightness=7,
-    port=None,
-    previous_state=None,
-):
-    """Build only the ENM commands required to reach the requested state.
-
-    When the previous hardware state is unknown, the complete safe sequence is
-    returned.  Turning a lamp on deliberately writes color and brightness
-    before the power command so that it cannot briefly light using stale
-    settings.
-    """
-    target_power = bool(power)
-    target_color = max(1, min(9, int(color_temperature)))
-    target_brightness = max(1, min(9, int(brightness))) if target_power else 0
-    commands = build_cage_light_commands(
-        cage_number,
-        target_power,
-        target_color,
-        target_brightness or 1,
-        port=port,
-    )
-
-    if not isinstance(previous_state, dict):
-        return commands
-
-    previous_power = bool(previous_state.get("power", False))
-    if not target_power:
-        return commands if previous_power else []
-    if not previous_power:
-        return commands
-
-    required_steps = set()
-    if int(previous_state.get("color_temperature", -1)) != target_color:
-        required_steps.add("light_color_temperature")
-    if int(previous_state.get("brightness", -1)) != target_brightness:
-        required_steps.add("light_brightness")
-    return [command for command in commands if command["switch_step"] in required_steps]
-
-
-def save_cage_light_state(cage_numbers, power, color_temperature=7, brightness=7):
+def save_cage_light_state(cage_numbers, rgb_channels):
+    rgb_channels = validate_light_channels(rgb_channels)
     saved_cages = []
     for cage_number in _normalize_cage_numbers(cage_numbers):
         config_path = CAGE_CONFIG_DIR / f"cage_{cage_number}_config.json"
@@ -113,10 +96,8 @@ def save_cage_light_state(cage_numbers, power, color_temperature=7, brightness=7
         if not isinstance(enm_module, dict):
             enm_module = {}
             config_data["ENM"] = enm_module
-        enm_module["config_0_value_1"] = "on" if power else "off"
-        if power:
-            enm_module["config_1_value_0"] = max(1, min(9, int(color_temperature)))
-            enm_module["config_1_value_1"] = max(1, min(9, int(brightness)))
+        enm_module["config_0_value_1"] = "on" if any(rgb_channels) else "off"
+        enm_module["rgb_light_channels"] = list(rgb_channels)
 
         _atomic_write_json(config_path, config_data)
         saved_cages.append(cage_number)
@@ -157,25 +138,3 @@ def _atomic_write_json(path: Path, data: dict) -> None:
         f.flush()
         os.fsync(f.fileno())
     tmp_path.replace(path)
-
-
-def force_save_cage_lights_off(cage_numbers: Iterable) -> List[int]:
-    """Synchronize local cage config so the setup UI opens with lamps off."""
-    saved_cages = []
-    for cage_number in _normalize_cage_numbers(cage_numbers):
-        config_path = CAGE_CONFIG_DIR / f"cage_{cage_number}_config.json"
-        config_data = _load_cage_config(config_path)
-
-        config_data["timestamp"] = time_util.get_format_from_time(time.time())
-        config_data["cage_id"] = cage_number
-
-        light_module = config_data.setdefault(LIGHT_MODULE, {})
-        if not isinstance(light_module, dict):
-            light_module = {}
-            config_data[LIGHT_MODULE] = light_module
-        light_module[LIGHT_CONFIG_KEY] = "off"
-
-        _atomic_write_json(config_path, config_data)
-        saved_cages.append(cage_number)
-        logger.info(f"shutdown light state saved: cage={cage_number}, path={config_path}")
-    return saved_cages

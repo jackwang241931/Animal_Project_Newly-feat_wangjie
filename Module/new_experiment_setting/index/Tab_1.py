@@ -27,7 +27,7 @@ from theme.ThemeQt6 import ThemedWindow
 from PyQt6 import QtGui, QtCore, QtWidgets
 from PyQt6.QtCore import QRect, Qt, pyqtSignal, QTimer, QEvent, pyqtSlot
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QScrollArea, QGroupBox, QLabel, QSlider, QRadioButton,
+    QWidget, QVBoxLayout, QScrollArea, QGroupBox, QLabel, QRadioButton,
     QGridLayout, QButtonGroup, QComboBox, QPushButton, QMessageBox, QHBoxLayout,
     QLineEdit, QDoubleSpinBox, QListWidget, QListWidgetItem, QCheckBox, QApplication
 )
@@ -1280,87 +1280,7 @@ class Tab_1(ThemedWindow, metaclass=SafeSingletonMeta):
         grid_layout1.addWidget(radio_on, 0, 1)
         grid_layout1.addWidget(radio_off, 0, 2)
 
-        # 第2个 GroupBox
-        group_box2 = QGroupBox(
-            f"{module_value['desc']}-{module_value['config'][0]['value'][1]['desc']}"
-        )
-        group_box2.setContentsMargins(10, 10, 10, 10)
-        scroll_area_layout.addWidget(group_box2)
-
-        grid_layout2 = QGridLayout()
-        grid_layout2.setContentsMargins(10, 30, 10, 10)
-        group_box2.setLayout(grid_layout2)
-
-        label = QLabel("选择鼠笼后将显示具体配置")
-        label.setStyleSheet("color: #999;")
-
-        radio_on = QRadioButton(
-            f"{module_value['config'][0]['value'][1]['refer_value']['0']['desc']}"
-        )
-        radio_on.setObjectName("on")
-        radio_on.setEnabled(False)
-        radio_off = QRadioButton(
-            f"{module_value['config'][0]['value'][1]['refer_value']['1']['desc']}"
-        )
-        radio_off.setObjectName("off")
-        radio_off.setChecked(True)
-        radio_off.setEnabled(False)
-
-        grid_layout2.addWidget(label, 0, 0)
-        grid_layout2.addWidget(radio_on, 0, 1)
-        grid_layout2.addWidget(radio_off, 0, 2)
-
-        # 第3个 GroupBox（滑块）
-        group_box3 = QGroupBox(
-            f"{module_value['desc']}-{module_value['config'][1]['value'][0]['desc']}"
-        )
-        group_box3.setContentsMargins(10, 10, 10, 10)
-        scroll_area_layout.addWidget(group_box3)
-
-        grid_layout3 = QGridLayout()
-        grid_layout3.setContentsMargins(10, 30, 10, 10)
-        group_box3.setLayout(grid_layout3)
-
-        label = QLabel("选择鼠笼后将显示具体配置")
-        label.setStyleSheet("color: #999;")
-        slider = QSlider()
-        slider.setOrientation(Qt.Orientation.Horizontal)
-        slider.setMinimum(1)
-        slider.setMaximum(9)
-        slider.setValue(1)
-        slider.setEnabled(False)
-
-        current_value_label = QLabel("当前值: 1")
-
-        grid_layout3.addWidget(label, 0, 0)
-        grid_layout3.addWidget(slider, 0, 1)
-        grid_layout3.addWidget(current_value_label, 0, 2)
-
-        # 第4个 GroupBox（滑块）
-        group_box4 = QGroupBox(
-            f"{module_value['desc']}-{module_value['config'][1]['value'][1]['desc']}"
-        )
-        group_box4.setContentsMargins(10, 10, 10, 10)
-        scroll_area_layout.addWidget(group_box4)
-
-        grid_layout4 = QGridLayout()
-        grid_layout4.setContentsMargins(10, 30, 10, 10)
-        group_box4.setLayout(grid_layout4)
-
-        label = QLabel("选择鼠笼后将显示具体配置")
-        label.setStyleSheet("color: #999;")
-        slider = QSlider()
-        slider.setOrientation(Qt.Orientation.Horizontal)
-        slider.setMinimum(1)
-        slider.setMaximum(9)
-        slider.setValue(1)
-        slider.setEnabled(False)
-
-        current_value_label = QLabel("当前值: 1")
-
-        grid_layout4.addWidget(label, 0, 0)
-        grid_layout4.addWidget(slider, 0, 1)
-        grid_layout4.addWidget(current_value_label, 0, 2)
+        scroll_area_layout.addWidget(QLabel("灯带开关和颜色请在“实验控制”页设置。"))
 
     def init_enm_config_ui_for_group(self, module_key, module_value, scroll_area_layout, group_num, saved_config=None):
         """初始化 ENM 配置UI（针对特定鼠笼）"""
@@ -1410,128 +1330,7 @@ class Tab_1(ThemedWindow, metaclass=SafeSingletonMeta):
         grid_layout1.addWidget(radio_on, 0, 1)
         grid_layout1.addWidget(radio_off, 0, 2)
 
-        # 第2个 GroupBox
-        group_box2 = QGroupBox(
-            f"{module_value['desc']}-{module_value['config'][0]['value'][1]['desc']}"
-        )
-        group_box2.setContentsMargins(10, 10, 10, 10)
-        scroll_area_layout.addWidget(group_box2)
-
-        grid_layout2 = QGridLayout()
-        grid_layout2.setContentsMargins(10, 30, 10, 10)
-        group_box2.setLayout(grid_layout2)
-
-        label = QLabel(f"鼠笼 {group_num}")
-
-        radio_on = QRadioButton(
-            f"{module_value['config'][0]['value'][1]['refer_value']['0']['desc']}"
-        )
-        radio_on.setObjectName("on")
-        radio_off = QRadioButton(
-            f"{module_value['config'][0]['value'][1]['refer_value']['1']['desc']}"
-        )
-        radio_off.setObjectName("off")
-
-        saved_value = saved_config.get('config_0_value_1', 'off')
-        if saved_value == 'on':
-            radio_on.setChecked(True)
-        else:
-            radio_off.setChecked(True)
-
-        button_group = QButtonGroup(grid_layout2)
-        button_group.addButton(radio_on)
-        button_group.addButton(radio_off)
-        button_group.buttonClicked.connect(
-            lambda button, address=module_value['address'], mouse_cage_number=group_num,
-                   function_code=module_value['config'][0]['function_code'],
-                   data_lists=module_value['config'][0]['value'][1]['refer_value'],
-                   config_key='ENM_config_0_value_1':
-            self.on_radio_button_clicked(button, address, mouse_cage_number, function_code, data_lists, config_key)
-        )
-
-        grid_layout2.addWidget(label, 0, 0)
-        grid_layout2.addWidget(radio_on, 0, 1)
-        grid_layout2.addWidget(radio_off, 0, 2)
-
-        # 第3个 GroupBox（滑块）
-        group_box3 = QGroupBox(
-            f"{module_value['desc']}-{module_value['config'][1]['value'][0]['desc']}"
-        )
-        group_box3.setContentsMargins(10, 10, 10, 10)
-        scroll_area_layout.addWidget(group_box3)
-
-        grid_layout3 = QGridLayout()
-        grid_layout3.setContentsMargins(10, 30, 10, 10)
-        group_box3.setLayout(grid_layout3)
-
-        label = QLabel(f"鼠笼 {group_num}")
-        slider = QSlider()
-        slider.setOrientation(Qt.Orientation.Horizontal)
-        slider.setMinimum(1)
-        slider.setMaximum(9)
-
-        saved_slider_value = saved_config.get('config_1_value_0', 1)
-        try:
-            slider.setValue(int(saved_slider_value))
-        except (ValueError, TypeError):
-            slider.setValue(1)
-
-        current_value_label = QLabel(f"当前值: {slider.value()}")
-
-        slider.valueChanged.connect(
-            lambda value, label=current_value_label: self.update_slider_label(value, label)
-        )
-        slider.sliderReleased.connect(
-            lambda address=module_value['address'], mouse_cage_number=group_num,
-                   function_code=module_value['config'][1]['function_code'],
-                   data_lists=module_value['config'][1]['value'][0]['refer_value'],
-                   slider=slider, config_key='ENM_config_1_value_0':
-            self.update_slider(address, mouse_cage_number, function_code, data_lists, slider, config_key)
-        )
-
-        grid_layout3.addWidget(label, 0, 0)
-        grid_layout3.addWidget(slider, 0, 1)
-        grid_layout3.addWidget(current_value_label, 0, 2)
-
-        # 第4个 GroupBox（滑块）
-        group_box4 = QGroupBox(
-            f"{module_value['desc']}-{module_value['config'][1]['value'][1]['desc']}"
-        )
-        group_box4.setContentsMargins(10, 10, 10, 10)
-        scroll_area_layout.addWidget(group_box4)
-
-        grid_layout4 = QGridLayout()
-        grid_layout4.setContentsMargins(10, 30, 10, 10)
-        group_box4.setLayout(grid_layout4)
-
-        label = QLabel(f"鼠笼 {group_num}")
-        slider = QSlider()
-        slider.setOrientation(Qt.Orientation.Horizontal)
-        slider.setMinimum(1)
-        slider.setMaximum(9)
-
-        saved_slider_value = saved_config.get('config_1_value_1', 1)
-        try:
-            slider.setValue(int(saved_slider_value))
-        except (ValueError, TypeError):
-            slider.setValue(1)
-
-        current_value_label = QLabel(f"当前值: {slider.value()}")
-
-        slider.valueChanged.connect(
-            lambda value, label=current_value_label: self.update_slider_label(value, label)
-        )
-        slider.sliderReleased.connect(
-            lambda address=module_value['address'], mouse_cage_number=group_num,
-                   function_code=module_value['config'][1]['function_code'],
-                   data_lists=module_value['config'][1]['value'][1]['refer_value'],
-                   slider=slider, config_key='ENM_config_1_value_1':
-            self.update_slider(address, mouse_cage_number, function_code, data_lists, slider, config_key)
-        )
-
-        grid_layout4.addWidget(label, 0, 0)
-        grid_layout4.addWidget(slider, 0, 1)
-        grid_layout4.addWidget(current_value_label, 0, 2)
+        scroll_area_layout.addWidget(QLabel("灯带开关和颜色请在“实验控制”页设置。"))
 
     # ==========事件处理==========
     def changeEvent(self, event: QEvent):
@@ -2439,45 +2238,6 @@ class Tab_1(ThemedWindow, metaclass=SafeSingletonMeta):
         self.send_message['function_code'] = format(function_code, '02X')
 
         self.send_data()
-
-    def update_slider(self, address, mouse_cage_number, function_code, data_lists, slider: QSlider, config_key=''):
-        """更新滑块值"""
-        value = slider.value()
-        data_list = ['00', '00', '00', '00']
-
-        if str(value) in data_lists:
-            data_list = [hex_str[2:] for hex_str in data_lists[str(value)]['value']]
-
-        if config_key:
-            if config_key.startswith('ENM_'):
-                module_type = 'ENM'
-                config_key_clean = config_key.replace('ENM_', '')
-            elif config_key.startswith('EM_'):
-                module_type = 'EM'
-                config_key_clean = config_key.replace('EM_', '')
-            else:
-                module_type = 'UNKNOWN'
-                config_key_clean = config_key
-
-            if module_type not in self.current_cage_config:
-                self.current_cage_config[module_type] = {}
-
-            self.current_cage_config[module_type][config_key_clean] = value
-            self._save_cage_config_to_json(mouse_cage_number, self.current_cage_config)
-
-        self.send_message['data'] = data_list
-        if mouse_cage_number == 0:
-            self.send_message['slave_id'] = format(address, '02X')
-        else:
-            self.send_message['slave_id'] = format(address + mouse_cage_number * 16, '02X')
-        self.send_message['function_code'] = format(function_code, '02X')
-
-        self.send_data()
-        # logger.info(f"✓ 笼子 {mouse_cage_number} 滑块配置已保存: {config_key}={value}")
-
-    def update_slider_label(self, value, label):
-        """更新滑块标签"""
-        label.setText(f"当前值: {value}")
 
     # ==========数据通信==========
     def send_data(self):

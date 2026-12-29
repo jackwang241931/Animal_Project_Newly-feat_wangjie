@@ -21,6 +21,7 @@ from public.config_class.ini_parser import ini_parser
 from public.entity.experiment_setting_entity import Group, Animal, AnimalGroupRecord
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Modbus.COM_Scan import scan_serial_ports_with_id
+from public.component.lighting_color_picker import LightingColorPicker
 from public.function.ufc_flow_control import (
     DEFAULT_M1_CO2_TOLERANCES_PPM,
     MAX_M1_CO2_TOLERANCE_PPM,
@@ -31,7 +32,6 @@ from public.util.time_util import time_util
 from public.dao.SQLite.Experiment_Setting_DAO_Handle import Experiment_Setting_DAO_Handle
 from public.util.custom_data_file_util import custom_template_file_util
 from public.util.lighting_schedule import (
-    LIGHTING_COLOR_PRESETS,
     default_lighting_schedule,
     normalize_lighting_schedule,
 )
@@ -731,25 +731,22 @@ class ExperimentConfigPage(QWidget):
         schedule = normalize_lighting_schedule(
             getattr(global_setting.get_setting("experiment_setting", None), "lighting_schedule", None)
         )
+        self._loaded_lighting_schedule = schedule
         self.lighting_enabled = QCheckBox("启用光照计划")
         self.lighting_enabled.setChecked(bool(schedule["enabled"]))
         layout.addWidget(self.lighting_enabled)
         self.lighting_mode = self._field(layout, "运行模式", "每日定时", True)
         self.lighting_mode.clear(); self.lighting_mode.addItems(["每日定时", "阶段实验"])
+        self.lighting_mode.setCurrentIndex(int(schedule["mode"] == "stage"))
         stage_grid = QGridLayout(); stage_grid.setHorizontalSpacing(6)
         self._lighting_stages = []
         for index, stage in enumerate(schedule["stages"][:4]):
             time_edit = QTimeEdit(); time_edit.setDisplayFormat("HH:mm"); time_edit.setTime(QTime.fromString(stage["time"], "HH:mm"))
             power = QCheckBox("开灯"); power.setChecked(bool(stage["power"]))
-            brightness = QSpinBox(); brightness.setRange(0, 9); brightness.setValue(int(stage["brightness"]))
-            color = QComboBox()
-            for preset_value, preset_label in LIGHTING_COLOR_PRESETS:
-                color.addItem(preset_label, preset_value)
-            color_index = color.findData(int(stage["color_temperature"]))
-            color.setCurrentIndex(max(0, color_index))
+            color = LightingColorPicker(stage)
             stage_grid.addWidget(QLabel(f"阶段 {index + 1}"), index, 0); stage_grid.addWidget(time_edit, index, 1); stage_grid.addWidget(power, index, 2)
-            stage_grid.addWidget(QLabel("亮度"), index, 3); stage_grid.addWidget(brightness, index, 4); stage_grid.addWidget(QLabel("光色/色温"), index, 5); stage_grid.addWidget(color, index, 6)
-            self._lighting_stages.append((time_edit, power, brightness, color))
+            stage_grid.addWidget(color, index, 3)
+            self._lighting_stages.append((time_edit, power, color))
         layout.addLayout(stage_grid)
         return card
 
@@ -1962,12 +1959,18 @@ class ExperimentConfigPage(QWidget):
 
     def _collect_lighting_schedule(self) -> dict:
         stages = []
-        for time_edit, power, brightness, color in self._lighting_stages:
-            stages.append({"time": time_edit.time().toString("HH:mm"), "power": power.isChecked(), "brightness": brightness.value(), "color_temperature": int(color.currentData() or 7), "duration_minutes": 720})
+        saved_stages = self._loaded_lighting_schedule["stages"]
+        for index, (time_edit, power, color) in enumerate(self._lighting_stages):
+            stages.append({
+                "time": time_edit.time().toString("HH:mm"),
+                "power": power.isChecked(),
+                "duration_minutes": saved_stages[index]["duration_minutes"],
+                **color.stage_color(),
+            })
         return normalize_lighting_schedule({
+            **self._loaded_lighting_schedule,
             "enabled": self.lighting_enabled.isChecked(),
             "mode": "stage" if self.lighting_mode.currentIndex() == 1 else "daily",
             "transition_minutes": 0,
-            "repeat": True,
-            "stages": stages or default_lighting_schedule()["stages"],
+            "stages": stages + saved_stages[len(stages):] or default_lighting_schedule()["stages"],
         })

@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from public.component.lighting_color_picker import LightingColorPicker
 from public.config_class.global_setting import global_setting
 from public.dao.SQLite.Experiment_Setting_DAO_Handle import Experiment_Setting_DAO_Handle
 from public.entity.enum.Public_Enum import AppState
@@ -36,6 +37,7 @@ from public.util.lighting_schedule import (
     DAILY_MODE,
     STAGE_MODE,
     default_lighting_schedule,
+    lighting_preview_color,
     next_lighting_change,
     normalize_lighting_schedule,
     resolve_lighting_state,
@@ -117,9 +119,9 @@ class LightingScheduleDialog(QDialog):
         table_header.addWidget(self.reset_button)
         main_layout.addLayout(table_header)
 
-        self.table = QTableWidget(0, 7)
+        self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
-            ["序号", "执行时间", "状态", "色温档位", "亮度档位", "持续时间（分钟）", "操作"]
+            ["序号", "执行时间", "状态", "灯光颜色", "持续时间（分钟）", "操作"]
         )
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.verticalHeader().setVisible(False)
@@ -127,11 +129,10 @@ class LightingScheduleDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(6, 92)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(5, 92)
         main_layout.addWidget(self.table, 1)
 
         self.preview_label = QLabel()
@@ -201,7 +202,6 @@ class LightingScheduleDialog(QDialog):
             "time": f"{hour:02d}:00",
             "power": True,
             "color_temperature": 7,
-            "brightness": 7,
             "duration_minutes": 60,
         })
         self._update_mode_ui()
@@ -225,21 +225,14 @@ class LightingScheduleDialog(QDialog):
         power_combo.setCurrentIndex(0 if stage.get("power", False) else 1)
         self.table.setCellWidget(row, 2, power_combo)
 
-        color_spin = QSpinBox()
-        color_spin.setRange(1, 9)
-        color_spin.setValue(int(stage.get("color_temperature", 7)))
-        self.table.setCellWidget(row, 3, color_spin)
-
-        brightness_spin = QSpinBox()
-        brightness_spin.setRange(1, 9)
-        brightness_spin.setValue(max(1, int(stage.get("brightness", 7) or 1)))
-        self.table.setCellWidget(row, 4, brightness_spin)
+        color = LightingColorPicker(stage)
+        self.table.setCellWidget(row, 3, color)
 
         duration_spin = QSpinBox()
         duration_spin.setRange(1, 10080)
         duration_spin.setValue(int(stage.get("duration_minutes", 60)))
         duration_spin.setSuffix(" 分钟")
-        self.table.setCellWidget(row, 5, duration_spin)
+        self.table.setCellWidget(row, 4, duration_spin)
 
         delete_button = QPushButton("删除")
         delete_button.setIcon(
@@ -277,26 +270,22 @@ class LightingScheduleDialog(QDialog):
                 0, lambda target_token=token: self._remove_row(target_token)
             )
         )
-        self.table.setCellWidget(row, 6, delete_button)
+        self.table.setCellWidget(row, 5, delete_button)
 
-        power_combo.currentIndexChanged.connect(
-            lambda _index, combo=power_combo, color=color_spin, brightness=brightness_spin:
-            self._sync_power_controls(combo, color, brightness)
-        )
+        power_combo.currentIndexChanged.connect(lambda _: color.setEnabled(bool(power_combo.currentData())))
         power_combo.currentIndexChanged.connect(self._update_preview)
         time_edit.timeChanged.connect(self._update_preview)
-        color_spin.valueChanged.connect(self._update_preview)
-        brightness_spin.valueChanged.connect(self._update_preview)
+        color.colorChanged.connect(self._update_preview)
         duration_spin.valueChanged.connect(self._update_preview)
-        self._sync_power_controls(power_combo, color_spin, brightness_spin)
+        color.setEnabled(bool(power_combo.currentData()))
 
     def _remove_row(self, row_token):
         row = next(
             (
                 candidate
                 for candidate in range(self.table.rowCount())
-                if self.table.cellWidget(candidate, 6) is not None
-                and self.table.cellWidget(candidate, 6).property(
+                if self.table.cellWidget(candidate, 5) is not None
+                and self.table.cellWidget(candidate, 5).property(
                     "lighting_schedule_row_token"
                 ) == row_token
             ),
@@ -358,12 +347,6 @@ class LightingScheduleDialog(QDialog):
         for row in range(self.table.rowCount()):
             self.table.item(row, 0).setText(str(row + 1))
 
-    @staticmethod
-    def _sync_power_controls(power_combo, color_spin, brightness_spin):
-        is_on = bool(power_combo.currentData())
-        color_spin.setEnabled(is_on)
-        brightness_spin.setEnabled(is_on)
-
     def _update_mode_ui(self):
         is_daily = self.mode_combo.currentData() == DAILY_MODE
         self.start_datetime.setEnabled(not is_daily)
@@ -375,7 +358,7 @@ class LightingScheduleDialog(QDialog):
             self.table_hint.setText("从阶段开始时间起，按每行持续时间依次执行。")
         for row in range(self.table.rowCount()):
             self.table.cellWidget(row, 1).setEnabled(is_daily)
-            self.table.cellWidget(row, 5).setEnabled(not is_daily)
+            self.table.cellWidget(row, 4).setEnabled(not is_daily)
         self._update_preview()
 
     def _update_enabled_ui(self):
@@ -412,16 +395,13 @@ class LightingScheduleDialog(QDialog):
     def _stage_from_row(self, row):
         time_edit = self.table.cellWidget(row, 1)
         power_combo = self.table.cellWidget(row, 2)
-        color_spin = self.table.cellWidget(row, 3)
-        brightness_spin = self.table.cellWidget(row, 4)
-        duration_spin = self.table.cellWidget(row, 5)
-        power = bool(power_combo.currentData())
+        color = self.table.cellWidget(row, 3)
+        duration_spin = self.table.cellWidget(row, 4)
         return {
             "time": time_edit.time().toString("HH:mm"),
-            "power": power,
-            "color_temperature": color_spin.value(),
-            "brightness": brightness_spin.value() if power else 0,
+            "power": bool(power_combo.currentData()),
             "duration_minutes": duration_spin.value(),
+            **color.stage_color(),
         }
 
     def _update_preview(self, *_args):
@@ -438,8 +418,8 @@ class LightingScheduleDialog(QDialog):
                 self.preview_label.setText("计划尚未开始。")
                 return
             state_text = (
-                f"开灯，色温 {state['color_temperature']}，亮度 {state['brightness']}"
-                if state["power"] else "关灯"
+                f"开灯 {lighting_preview_color(state['rgb_channels'])}"
+                if any(state["rgb_channels"]) else "关灯"
             )
             next_text = next_change.strftime("%Y-%m-%d %H:%M:%S") if next_change else "无"
             self.preview_label.setText(f"按当前时间预览：{state_text}；下一次切换：{next_text}")
