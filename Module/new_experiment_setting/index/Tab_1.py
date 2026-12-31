@@ -17,6 +17,7 @@ from public.component.Guide_tutorial_interface.Tutorial_Manager import TutorialM
 from public.component.dialog.custom.InfoDialog import InfoDialog
 from public.config_class.App_Setting import AppSettings
 from public.config_class.global_setting import global_setting
+from public.config_class.lighting_config import use_new_rgb_protocol
 from public.entity.MyQThread import MyQThread
 from public.entity.enum.Public_Enum import AppState, Tutorial_Type
 from public.entity.experiment_setting_entity import Experiment_setting_entity
@@ -27,7 +28,7 @@ from theme.ThemeQt6 import ThemedWindow
 from PyQt6 import QtGui, QtCore, QtWidgets
 from PyQt6.QtCore import QRect, Qt, pyqtSignal, QTimer, QEvent, pyqtSlot
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QScrollArea, QGroupBox, QLabel, QRadioButton,
+    QWidget, QVBoxLayout, QScrollArea, QGroupBox, QLabel, QRadioButton, QSlider,
     QGridLayout, QButtonGroup, QComboBox, QPushButton, QMessageBox, QHBoxLayout,
     QLineEdit, QDoubleSpinBox, QListWidget, QListWidgetItem, QCheckBox, QApplication
 )
@@ -1280,7 +1281,7 @@ class Tab_1(ThemedWindow, metaclass=SafeSingletonMeta):
         grid_layout1.addWidget(radio_on, 0, 1)
         grid_layout1.addWidget(radio_off, 0, 2)
 
-        scroll_area_layout.addWidget(QLabel("灯带开关和颜色请在“实验控制”页设置。"))
+        self._add_enm_lighting_controls(module_value, scroll_area_layout)
 
     def init_enm_config_ui_for_group(self, module_key, module_value, scroll_area_layout, group_num, saved_config=None):
         """初始化 ENM 配置UI（针对特定鼠笼）"""
@@ -1330,7 +1331,70 @@ class Tab_1(ThemedWindow, metaclass=SafeSingletonMeta):
         grid_layout1.addWidget(radio_on, 0, 1)
         grid_layout1.addWidget(radio_off, 0, 2)
 
-        scroll_area_layout.addWidget(QLabel("灯带开关和颜色请在“实验控制”页设置。"))
+        self._add_enm_lighting_controls(module_value, scroll_area_layout, group_num, saved_config)
+
+    def _add_enm_lighting_controls(self, module, layout, cage=None, saved=None):
+        if use_new_rgb_protocol():
+            layout.addWidget(QLabel("灯带开关和颜色请在“实验控制”页设置。"))
+            return
+        saved = saved or {}
+        power = module["config"][0]["value"][1]
+        levels = module["config"][1]["value"]
+        for item, config_key in (
+            (power, "config_0_value_1"), (levels[0], "config_1_value_0"), (levels[1], "config_1_value_1"),
+        ):
+            box = QGroupBox(f"{module['desc']}-{item['desc']}")
+            box.setContentsMargins(10, 10, 10, 10)
+            grid = QGridLayout(box)
+            grid.setContentsMargins(10, 30, 10, 10)
+            label = QLabel(f"鼠笼 {cage}" if cage is not None else "选择鼠笼后将显示具体配置")
+            if cage is None:
+                label.setStyleSheet("color: #999;")
+            grid.addWidget(label, 0, 0)
+            options = item["refer_value"]
+            if item is power:
+                group = QButtonGroup(box)
+                for column, (key, name) in enumerate((("0", "on"), ("1", "off")), 1):
+                    button = QRadioButton(options[key]["desc"])
+                    button.setObjectName(name)
+                    button.setEnabled(cage is not None)
+                    group.addButton(button)
+                    button.setChecked(saved.get(config_key, "off") == name)
+                    grid.addWidget(button, 0, column)
+                if cage is not None:
+                    group.buttonClicked.connect(
+                        lambda button, data=options: self.on_radio_button_clicked(
+                            button, module["address"], cage, 5, data, "ENM_config_0_value_1",
+                        )
+                    )
+            else:
+                slider = QSlider(Qt.Orientation.Horizontal)
+                slider.setRange(1, 9)
+                try:
+                    slider.setValue(int(saved.get(config_key, 1)))
+                except (TypeError, ValueError):
+                    slider.setValue(1)
+                slider.setEnabled(cage is not None)
+                current = QLabel(f"当前值: {slider.value()}")
+                slider.valueChanged.connect(lambda value, target=current: target.setText(f"当前值: {value}"))
+                if cage is not None:
+                    slider.sliderReleased.connect(
+                        lambda editor=slider, data=options, key=config_key:
+                        self._send_legacy_light_level(module["address"], cage, editor.value(), data, key)
+                    )
+                grid.addWidget(slider, 0, 1)
+                grid.addWidget(current, 0, 2)
+            layout.addWidget(box)
+
+    def _send_legacy_light_level(self, address, cage, level, options, config_key):
+        self.current_cage_config.setdefault("ENM", {})[config_key] = level
+        self._save_cage_config_to_json(cage, self.current_cage_config)
+        self.send_message.update(
+            data=[part[2:] for part in options[str(level)]["value"]],
+            slave_id=f"{address + cage * 16:02X}",
+            function_code="06",
+        )
+        self.send_data()
 
     # ==========事件处理==========
     def changeEvent(self, event: QEvent):

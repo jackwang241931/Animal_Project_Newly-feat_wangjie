@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 
 from public.component.lighting_color_picker import LightingColorPicker
 from public.config_class.global_setting import global_setting
+from public.config_class.lighting_config import use_new_rgb_protocol
 from public.dao.SQLite.Experiment_Setting_DAO_Handle import Experiment_Setting_DAO_Handle
 from public.entity.enum.Public_Enum import AppState
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
@@ -37,6 +38,8 @@ from public.util.lighting_schedule import (
     DAILY_MODE,
     STAGE_MODE,
     default_lighting_schedule,
+    edit_legacy_light_color,
+    legacy_light_brightness,
     lighting_preview_color,
     next_lighting_change,
     normalize_lighting_schedule,
@@ -53,6 +56,9 @@ class LightingScheduleDialog(QDialog):
         self.setMinimumSize(920, 620)
         self._loading = False
         self._row_token_counter = 0
+        self._use_rgb = use_new_rgb_protocol()
+        self._duration_column = 4 if self._use_rgb else 5
+        self._delete_column = self._duration_column + 1
         self._build_ui()
         self._load_current_schedule()
 
@@ -119,20 +125,21 @@ class LightingScheduleDialog(QDialog):
         table_header.addWidget(self.reset_button)
         main_layout.addLayout(table_header)
 
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(
-            ["序号", "执行时间", "状态", "灯光颜色", "持续时间（分钟）", "操作"]
-        )
+        color_headers = ["灯光颜色"] if self._use_rgb else ["色温档位", "亮度档位"]
+        self.table = QTableWidget(0, self._delete_column + 1)
+        self.table.setHorizontalHeaderLabels(["序号", "执行时间", "状态", *color_headers, "持续时间（分钟）", "操作"])
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(5, 92)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch if self._use_rgb else QHeaderView.ResizeMode.ResizeToContents)
+        if not self._use_rgb:
+            header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(self._duration_column, QHeaderView.ResizeMode.ResizeToContents if self._use_rgb else QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(self._delete_column, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self._delete_column, 92)
         main_layout.addWidget(self.table, 1)
 
         self.preview_label = QLabel()
@@ -225,14 +232,31 @@ class LightingScheduleDialog(QDialog):
         power_combo.setCurrentIndex(0 if stage.get("power", False) else 1)
         self.table.setCellWidget(row, 2, power_combo)
 
-        color = LightingColorPicker(stage)
+        if self._use_rgb:
+            color = LightingColorPicker(stage)
+            color.colorChanged.connect(self._update_preview)
+            color_widgets = (color,)
+        else:
+            color = QSpinBox()
+            color.setRange(1, 9)
+            color.setValue(stage.get("color_temperature", 7))
+            color.setProperty("lighting_stage", stage)
+            if "custom_rgb" in stage:
+                color.setToolTip("当前使用旧版灯带，请确认本阶段的色温和亮度档位。")
+            brightness = QSpinBox()
+            brightness.setRange(1, 9)
+            brightness.setValue(legacy_light_brightness(stage))
+            self.table.setCellWidget(row, 4, brightness)
+            color.valueChanged.connect(self._update_preview)
+            brightness.valueChanged.connect(self._update_preview)
+            color_widgets = (color, brightness)
         self.table.setCellWidget(row, 3, color)
 
         duration_spin = QSpinBox()
         duration_spin.setRange(1, 10080)
         duration_spin.setValue(int(stage.get("duration_minutes", 60)))
         duration_spin.setSuffix(" 分钟")
-        self.table.setCellWidget(row, 4, duration_spin)
+        self.table.setCellWidget(row, self._duration_column, duration_spin)
 
         delete_button = QPushButton("删除")
         delete_button.setIcon(
@@ -270,22 +294,25 @@ class LightingScheduleDialog(QDialog):
                 0, lambda target_token=token: self._remove_row(target_token)
             )
         )
-        self.table.setCellWidget(row, 5, delete_button)
+        self.table.setCellWidget(row, self._delete_column, delete_button)
 
-        power_combo.currentIndexChanged.connect(lambda _: color.setEnabled(bool(power_combo.currentData())))
+        def update_power_controls():
+            for widget in color_widgets:
+                widget.setEnabled(bool(power_combo.currentData()))
+
+        power_combo.currentIndexChanged.connect(update_power_controls)
         power_combo.currentIndexChanged.connect(self._update_preview)
         time_edit.timeChanged.connect(self._update_preview)
-        color.colorChanged.connect(self._update_preview)
         duration_spin.valueChanged.connect(self._update_preview)
-        color.setEnabled(bool(power_combo.currentData()))
+        update_power_controls()
 
     def _remove_row(self, row_token):
         row = next(
             (
                 candidate
                 for candidate in range(self.table.rowCount())
-                if self.table.cellWidget(candidate, 5) is not None
-                and self.table.cellWidget(candidate, 5).property(
+                if self.table.cellWidget(candidate, self._delete_column) is not None
+                and self.table.cellWidget(candidate, self._delete_column).property(
                     "lighting_schedule_row_token"
                 ) == row_token
             ),
@@ -358,7 +385,7 @@ class LightingScheduleDialog(QDialog):
             self.table_hint.setText("从阶段开始时间起，按每行持续时间依次执行。")
         for row in range(self.table.rowCount()):
             self.table.cellWidget(row, 1).setEnabled(is_daily)
-            self.table.cellWidget(row, 4).setEnabled(not is_daily)
+            self.table.cellWidget(row, self._duration_column).setEnabled(not is_daily)
         self._update_preview()
 
     def _update_enabled_ui(self):
@@ -396,12 +423,17 @@ class LightingScheduleDialog(QDialog):
         time_edit = self.table.cellWidget(row, 1)
         power_combo = self.table.cellWidget(row, 2)
         color = self.table.cellWidget(row, 3)
-        duration_spin = self.table.cellWidget(row, 4)
+        duration_spin = self.table.cellWidget(row, self._duration_column)
+        if self._use_rgb:
+            stage_color = color.stage_color()
+        else:
+            brightness = self.table.cellWidget(row, 4).value()
+            stage_color = edit_legacy_light_color(color.property("lighting_stage"), color.value(), brightness)
         return {
             "time": time_edit.time().toString("HH:mm"),
             "power": bool(power_combo.currentData()),
             "duration_minutes": duration_spin.value(),
-            **color.stage_color(),
+            **stage_color,
         }
 
     def _update_preview(self, *_args):
@@ -412,15 +444,16 @@ class LightingScheduleDialog(QDialog):
             if not schedule["enabled"]:
                 self.preview_label.setText("定时光照未启用，实验期间保持手动控制。")
                 return
-            state = resolve_lighting_state(schedule, datetime.now())
+            state = resolve_lighting_state(schedule, datetime.now(), use_rgb=self._use_rgb)
             next_change = next_lighting_change(schedule, datetime.now())
             if state is None:
                 self.preview_label.setText("计划尚未开始。")
                 return
-            state_text = (
-                f"开灯 {lighting_preview_color(state['rgb_channels'])}"
-                if any(state["rgb_channels"]) else "关灯"
-            )
+            state_text = "关灯"
+            if self._use_rgb and any(state["rgb_channels"]):
+                state_text = f"开灯 {lighting_preview_color(state['rgb_channels'])}"
+            elif not self._use_rgb and state["power"]:
+                state_text = f"开灯，色温 {state['color_temperature']}，亮度 {state['brightness']}"
             next_text = next_change.strftime("%Y-%m-%d %H:%M:%S") if next_change else "无"
             self.preview_label.setText(f"按当前时间预览：{state_text}；下一次切换：{next_text}")
         except Exception as e:

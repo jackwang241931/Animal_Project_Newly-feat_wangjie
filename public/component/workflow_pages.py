@@ -42,6 +42,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QScrollArea,
+    QSlider,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -57,6 +58,7 @@ from public.component.table_column_selector import TableColumnSelector
 from loguru import logger
 
 from public.config_class.global_setting import global_setting
+from public.config_class.lighting_config import use_new_rgb_protocol
 from public.component.system_status.system_status_page import (
     calculate_ee,
     derive_channel_status_issues,
@@ -838,6 +840,8 @@ class ExperimentControlPage(_BaseWorkflowPage):
         self.cage_control_rows = {}
         self.cage_control_buttons = {}
         self.cage_rgb_pickers = {}
+        self.cage_control_sliders = {}
+        self._use_rgb_lighting = use_new_rgb_protocol()
         self._pending_cage_controls: dict[str, tuple[int, str, Any]] = {}
         for cage in range(1, 9):
             row = QFrame()
@@ -867,21 +871,41 @@ class ExperimentControlPage(_BaseWorkflowPage):
                 switches.addWidget(button)
             switches.addStretch(1)
             row_box.addLayout(switches)
-            rgb_row = QWidget(row)
-            rgb_layout = QHBoxLayout(rgb_row)
-            rgb_layout.setContentsMargins(0, 0, 0, 0)
-            picker = LightingColorPicker(parent=rgb_row)
-            apply_rgb = QPushButton("应用颜色", rgb_row)
-            apply_rgb.clicked.connect(
-                lambda _checked=False, c=cage, editor=picker:
-                self._send_cage_control(c, "light_rgb", editor.channels())
-            )
-            rgb_layout.addWidget(picker)
-            rgb_layout.addWidget(apply_rgb)
-            rgb_layout.addStretch()
-            row_box.addWidget(rgb_row)
-            self.cage_rgb_pickers[cage] = picker
-            environment_widgets.append(rgb_row)
+            if self._use_rgb_lighting:
+                rgb_row = QWidget(row)
+                rgb_layout = QHBoxLayout(rgb_row)
+                rgb_layout.setContentsMargins(0, 0, 0, 0)
+                picker = LightingColorPicker(parent=rgb_row)
+                apply_rgb = QPushButton("应用颜色", rgb_row)
+                apply_rgb.clicked.connect(
+                    lambda _checked=False, c=cage, editor=picker:
+                    self._send_cage_control(c, "light_rgb", editor.channels())
+                )
+                rgb_layout.addWidget(picker)
+                rgb_layout.addWidget(apply_rgb)
+                rgb_layout.addStretch()
+                row_box.addWidget(rgb_row)
+                self.cage_rgb_pickers[cage] = picker
+                environment_widgets.append(rgb_row)
+            else:
+                levels = QHBoxLayout()
+                levels.setSpacing(8)
+                for control, title in (("light_color", "光照色温"), ("light_brightness", "光照亮度")):
+                    slider = QSlider(Qt.Orientation.Horizontal)
+                    slider.setRange(1, 9)
+                    slider.setValue(1)
+                    current = QLabel("当前值: 1")
+                    slider.valueChanged.connect(lambda value, label=current: label.setText(f"当前值: {value}"))
+                    slider.sliderReleased.connect(
+                        lambda c=cage, kind=control, editor=slider:
+                        self._send_cage_control(c, kind, editor.value())
+                    )
+                    self.cage_control_sliders[(cage, control)] = slider
+                    for widget in (QLabel(title), slider, current):
+                        levels.addWidget(widget)
+                        environment_widgets.append(widget)
+                    levels.setStretch(levels.count() - 2, 1)
+                row_box.addLayout(levels)
             cage_box.addWidget(row)
             self.cage_control_rows[cage] = (row, environment_widgets, food_widgets)
         self.cage_control_feedback = QLabel("操作发出后以设备回包为准，此处不预设开关状态。")
@@ -1006,7 +1030,7 @@ class ExperimentControlPage(_BaseWorkflowPage):
 
     def _send_cage_control(self, cage: int, control: str, value: Any) -> None:
         setting = global_setting.get_setting("experiment_setting", None)
-        if control == "light":
+        if self._use_rgb_lighting and control == "light":
             picker = self.cage_rgb_pickers[cage]
             control, value = "light_rgb", picker.channels() if value == "on" else LIGHTS_OFF_CHANNELS
         detection = global_setting.get_setting("mouse_cage_detect_state_dict", {})
@@ -1069,6 +1093,10 @@ class ExperimentControlPage(_BaseWorkflowPage):
             ("wheel_brake", "release"): "解除跑轮刹车",
             ("food_door", "open"): "开食槽门",
             ("food_door", "close"): "关食槽门",
+            ("light", "on"): "开灯",
+            ("light", "off"): "关灯",
+            ("light_color", None): "设置光照色温",
+            ("light_brightness", None): "设置光照亮度",
         }
         if control == "light_rgb":
             action = "设置 RGB 灯光"
@@ -1086,6 +1114,9 @@ class ExperimentControlPage(_BaseWorkflowPage):
         button = None if control == "light_rgb" else self.cage_control_buttons.get((cage, control, value))
         if button is not None:
             button.setToolTip(text)
+        slider = self.cage_control_sliders.get((cage, control))
+        if success and slider is not None:
+            slider.setValue(int(value))
 
     def _open_calibration_details(
         self, calibration_type: str | None, *, new_standalone_run: bool = False,

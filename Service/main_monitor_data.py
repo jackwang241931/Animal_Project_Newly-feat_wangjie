@@ -23,6 +23,7 @@ from Service.UFC_UGC_ZOS_Service.index.UFC_UGC_ZOS_index import UFC_UGC_ZOS_inde
 
 from public.config_class import global_load
 from public.config_class.global_setting import global_setting
+from public.config_class.lighting_config import use_new_rgb_protocol
 
 from public.dao.SQLite.Monitor_Datas_Handle import Monitor_Datas_Handle
 from public.entity.MyQThread import MyQThread, MyThread
@@ -38,7 +39,7 @@ from public.function.Modbus.New_Mod_Bus import ModbusRTUMasterNew
 from public.function.Modbus.Modbus_Response_Parser import get_module_name
 from public.function.Modbus.parallel_m1 import BOARD_KEY, BOARD_SOURCE, ParallelM1Board
 from Service.UFC_UGC_ZOS_Service.function.o2_compensation import calculate_o2_compensated
-from public.function.cage_control_commands import build_cage_control_command
+from public.function.cage_control_commands import build_cage_control_command, build_legacy_lighting_commands
 from Service.flow_control_service import FlowControlService
 from public.function.ufc_flow_control import (
     confirmed_flow_setpoints, control_options, m1_flow_target, remember_flow_setpoints,
@@ -67,6 +68,7 @@ from public.util.cage_light_state_util import (
     apply_cage_rgb_light,
     build_cage_rgb_light_command,
     save_cage_light_state,
+    save_legacy_cage_light_state,
 )
 from public.util.experiment_module_selection import (
     channel_module_enabled,
@@ -1672,6 +1674,8 @@ class read_queue_data_Thread(MyQThread):
                                 raise RuntimeError("串口发送线程未运行")
                             port = global_setting.get_setting("port", None)
                             if control == "light_rgb":
+                                if not use_new_rgb_protocol():
+                                    raise ValueError("当前使用旧版灯带协议")
                                 command = build_cage_rgb_light_command(cage_number, request.get("value"), port)
                                 command["cage_control"] = True
                                 command["rgb_deadline"] = time.monotonic() + LIGHTING_COMMAND_RESULT_TIMEOUT_SECONDS
@@ -3066,6 +3070,8 @@ class LightingScheduleThread(QThread):
         self._running = True
         self._force_apply = True
         self._last_signature = None
+        self._use_rgb = use_new_rgb_protocol()
+        self._applied_legacy_states = {}
 
     def set_schedule(self, schedule, apply_now=False):
         with self._lock:
@@ -3090,9 +3096,9 @@ class LightingScheduleThread(QThread):
                 force_apply = self._force_apply
                 self._force_apply = False
             try:
-                state = resolve_lighting_state(schedule, datetime.now())
+                state = resolve_lighting_state(schedule, datetime.now(), use_rgb=self._use_rgb)
                 if state is not None:
-                    signature = (state["stage_key"], state["rgb_channels"])
+                    signature = (state["stage_key"], state["rgb_channels"]) if self._use_rgb else state
                     if force_apply or signature != self._last_signature:
                         # A partial device failure is considered handled for
                         # this stage after its bounded retries.  Do not retry
@@ -3111,26 +3117,39 @@ class LightingScheduleThread(QThread):
         if getattr(self._sender, "modbus", None) is None:
             logger.warning("lighting schedule waiting: modbus unavailable")
             return False
-        rgb_channels = state["rgb_channels"]
         attempted_sends = 0
         successful_cages = []
         failed_cages = []
         for cage in self._cages:
             port = global_setting.get_setting("port", None)
-            command = build_cage_rgb_light_command(cage, rgb_channels, port)
-            cage_success, attempts = self._send_command_with_retry(cage, command)
-            attempted_sends += attempts
+            if self._use_rgb:
+                commands = [build_cage_rgb_light_command(cage, state["rgb_channels"], port)]
+            else:
+                commands = build_legacy_lighting_commands(cage, state, port, self._applied_legacy_states.get(cage))
+            cage_success = True
+            for command in commands:
+                cage_success, attempts = self._send_command_with_retry(cage, command)
+                attempted_sends += attempts
+                if not cage_success:
+                    break
             if cage_success:
                 try:
-                    save_cage_light_state([cage], rgb_channels)
+                    if self._use_rgb:
+                        save_cage_light_state([cage], state["rgb_channels"])
+                    else:
+                        self._applied_legacy_states[cage] = dict(state)
+                        save_legacy_cage_light_state(
+                            [cage], state["power"], state["color_temperature"], state["brightness"],
+                        )
                 except OSError as error:
-                    logger.warning(f"CH{cage:02d} RGB 灯光已确认，保存本地状态失败：{error}")
+                    logger.warning(f"CH{cage:02d} 灯光已确认，保存本地状态失败：{error}")
                 successful_cages.append(cage)
             else:
+                self._applied_legacy_states.pop(cage, None)
                 failed_cages.append(cage)
         logger.info(
             "lighting schedule applied: "
-            f"stage={state['stage_key']}, cages={self._cages}, rgb_channels={rgb_channels}, "
+            f"cages={self._cages}, state={state}, "
             f"successful_cages={successful_cages}, failed_cages={failed_cages}, "
             f"attempted_sends={attempted_sends}"
         )
@@ -4249,6 +4268,23 @@ def _send_opened_mouse_cages_light_off(cages):
     return confirmed_cages
 
 
+def _shutdown_legacy_lights(cages):
+    try:
+        if send_thread is None or not send_thread.isRunning():
+            logger.warning(f"旧版灯带关灯指令未发送，串口发送线程未运行：{cages}")
+            return
+        port = global_setting.get_setting("port", None)
+        for cage in cages:
+            command = build_legacy_lighting_commands(cage, {"power": False}, port)[0]
+            command["switch_step"] = "shutdown_light_off"
+            send_thread.add_message(message={"message": command}, urgent=True, origin="monitor_data_stop")
+        time.sleep(min(3.0, 0.25 * len(cages) + 0.5))
+    except (ValueError, RuntimeError) as error:
+        logger.warning(f"旧版灯带关灯指令发送失败：{error}")
+    finally:
+        save_legacy_cage_light_state(cages, power=False)
+
+
 def _force_shutdown_lights_off_and_sync_state():
     global _shutdown_lights_off_done
     cages = _get_opened_mouse_cages_for_light_off()
@@ -4265,6 +4301,9 @@ def _force_shutdown_lights_off_and_sync_state():
         enabled = set(enabled_cages_for_module(setting, "environment"))
         cages = [cage for cage in cages if cage in enabled]
     if not cages:
+        return
+    if not use_new_rgb_protocol():
+        _shutdown_legacy_lights(cages)
         return
     confirmed_cages = _send_opened_mouse_cages_light_off(cages)
     save_cage_light_state(confirmed_cages, LIGHTS_OFF_CHANNELS)

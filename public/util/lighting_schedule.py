@@ -64,6 +64,32 @@ def resolve_light_channels(stage):
     return LIGHTING_PRESET_CHANNELS[_clamp_level(stage.get("color_temperature"), 7)]
 
 
+def legacy_light_brightness(stage):
+    if "brightness" in stage:
+        return _clamp_level(stage["brightness"] or 7, 7)
+    # Recover levels saved by the earlier migration to RGB preset channels.
+    channels = stage.get("preset_channels")
+    if channels is not None:
+        preset = LIGHTING_PRESET_CHANNELS[_clamp_level(stage.get("color_temperature"), 7)]
+        for level in range(MIN_LIGHT_LEVEL, MAX_LIGHT_LEVEL + 1):
+            if list(channels) == [round(value * level / MAX_LIGHT_LEVEL) for value in preset]:
+                return level
+    return 7
+
+
+def edit_legacy_light_color(stage, color_temperature, brightness):
+    color = {"color_temperature": color_temperature}
+    if "custom_rgb" in stage:
+        color["custom_rgb"] = stage["custom_rgb"]
+    if color_temperature == stage.get("color_temperature") and brightness == legacy_light_brightness(stage):
+        for key in ("brightness", "preset_channels", "rgb_full_preset"):
+            if key in stage:
+                color[key] = stage[key]
+    else:
+        color["brightness"] = brightness
+    return color
+
+
 def default_lighting_schedule():
     return {
         "version": 1,
@@ -117,6 +143,10 @@ def normalize_lighting_schedule(schedule):
                 "color_temperature": _clamp_level(raw_stage.get("color_temperature"), 7),
                 "duration_minutes": max(1, _safe_int(raw_stage.get("duration_minutes"), 60)),
             }
+            if "brightness" in raw_stage:
+                stage["brightness"] = legacy_light_brightness(raw_stage)
+            if raw_stage.get("rgb_full_preset") is True:
+                stage["rgb_full_preset"] = True
             try:
                 if "custom_rgb" in raw_stage:
                     stage["custom_rgb"] = list(validate_light_channels(raw_stage["custom_rgb"], count=3))
@@ -164,7 +194,7 @@ def validate_lighting_schedule(schedule):
     return normalized
 
 
-def resolve_lighting_state(schedule, now=None):
+def resolve_lighting_state(schedule, now=None, *, use_rgb=True):
     schedule = normalize_lighting_schedule(schedule)
     if not schedule["enabled"]:
         return None
@@ -178,11 +208,13 @@ def resolve_lighting_state(schedule, now=None):
             return None
         stage, previous, elapsed_seconds, stage_key = resolved
 
-    return {
-        "power": stage["power"],
-        "stage_key": stage_key,
-        "rgb_channels": resolve_light_channels(stage) if stage["power"] else LIGHTS_OFF_CHANNELS,
-    }
+    state = {"power": stage["power"], "stage_key": stage_key}
+    if use_rgb:
+        state["rgb_channels"] = resolve_light_channels(stage) if stage["power"] else LIGHTS_OFF_CHANNELS
+    else:
+        state["color_temperature"] = stage["color_temperature"]
+        state["brightness"] = legacy_light_brightness(stage) if stage["power"] else 0
+    return state
 
 
 def next_lighting_change(schedule, now=None):

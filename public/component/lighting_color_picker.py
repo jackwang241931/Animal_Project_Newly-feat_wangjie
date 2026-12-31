@@ -35,6 +35,7 @@ class LightingColorPicker(QWidget):
         stage = stage or {}
         self._preset = int(stage.get("color_temperature", 7))
         self._preset_channels = stage.get("preset_channels")
+        self._legacy_brightness = stage.get("brightness")
         self._custom_rgb = stage.get("custom_rgb")
         self._custom_index = -1
 
@@ -63,6 +64,9 @@ class LightingColorPicker(QWidget):
 
     def stage_color(self):
         color = {"color_temperature": self._preset}
+        if self._legacy_brightness is not None:
+            color["brightness"] = self._legacy_brightness
+            color["rgb_full_preset"] = self._preset_channels is None
         if self._preset_channels is not None:
             color["preset_channels"] = list(self._preset_channels)
         if self.presets.currentIndex() == self._custom_index and self._custom_rgb is not None:

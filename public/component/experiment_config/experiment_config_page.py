@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 )
 from public.config_class.global_setting import global_setting
 from public.config_class.ini_parser import ini_parser
+from public.config_class.lighting_config import use_new_rgb_protocol
 from public.entity.experiment_setting_entity import Group, Animal, AnimalGroupRecord
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Modbus.COM_Scan import scan_serial_ports_with_id
@@ -32,7 +33,10 @@ from public.util.time_util import time_util
 from public.dao.SQLite.Experiment_Setting_DAO_Handle import Experiment_Setting_DAO_Handle
 from public.util.custom_data_file_util import custom_template_file_util
 from public.util.lighting_schedule import (
+    LIGHTING_COLOR_PRESETS,
     default_lighting_schedule,
+    edit_legacy_light_color,
+    legacy_light_brightness,
     normalize_lighting_schedule,
 )
 from public.util.project_paths import PROJECT_ROOT
@@ -732,6 +736,7 @@ class ExperimentConfigPage(QWidget):
             getattr(global_setting.get_setting("experiment_setting", None), "lighting_schedule", None)
         )
         self._loaded_lighting_schedule = schedule
+        self._use_rgb_lighting = use_new_rgb_protocol()
         self.lighting_enabled = QCheckBox("启用光照计划")
         self.lighting_enabled.setChecked(bool(schedule["enabled"]))
         layout.addWidget(self.lighting_enabled)
@@ -743,10 +748,26 @@ class ExperimentConfigPage(QWidget):
         for index, stage in enumerate(schedule["stages"][:4]):
             time_edit = QTimeEdit(); time_edit.setDisplayFormat("HH:mm"); time_edit.setTime(QTime.fromString(stage["time"], "HH:mm"))
             power = QCheckBox("开灯"); power.setChecked(bool(stage["power"]))
-            color = LightingColorPicker(stage)
             stage_grid.addWidget(QLabel(f"阶段 {index + 1}"), index, 0); stage_grid.addWidget(time_edit, index, 1); stage_grid.addWidget(power, index, 2)
-            stage_grid.addWidget(color, index, 3)
-            self._lighting_stages.append((time_edit, power, color))
+            if self._use_rgb_lighting:
+                color = LightingColorPicker(stage)
+                stage_grid.addWidget(color, index, 3)
+                brightness = None
+            else:
+                brightness = QSpinBox()
+                brightness.setRange(1, 9)
+                brightness.setValue(legacy_light_brightness(stage))
+                color = QComboBox()
+                for preset_value, preset_label in LIGHTING_COLOR_PRESETS:
+                    color.addItem(preset_label, preset_value)
+                color.setCurrentIndex(color.findData(stage["color_temperature"]))
+                if "custom_rgb" in stage:
+                    color.setToolTip("当前使用旧版灯带，请确认本阶段的色温和亮度档位。")
+                stage_grid.addWidget(QLabel("亮度"), index, 3)
+                stage_grid.addWidget(brightness, index, 4)
+                stage_grid.addWidget(QLabel("光色/色温"), index, 5)
+                stage_grid.addWidget(color, index, 6)
+            self._lighting_stages.append((time_edit, power, color, brightness))
         layout.addLayout(stage_grid)
         return card
 
@@ -1960,12 +1981,17 @@ class ExperimentConfigPage(QWidget):
     def _collect_lighting_schedule(self) -> dict:
         stages = []
         saved_stages = self._loaded_lighting_schedule["stages"]
-        for index, (time_edit, power, color) in enumerate(self._lighting_stages):
+        for index, (time_edit, power, color, brightness) in enumerate(self._lighting_stages):
+            saved_stage = saved_stages[index]
+            if self._use_rgb_lighting:
+                stage_color = color.stage_color()
+            else:
+                stage_color = edit_legacy_light_color(saved_stage, color.currentData(), brightness.value())
             stages.append({
                 "time": time_edit.time().toString("HH:mm"),
                 "power": power.isChecked(),
-                "duration_minutes": saved_stages[index]["duration_minutes"],
-                **color.stage_color(),
+                "duration_minutes": saved_stage["duration_minutes"],
+                **stage_color,
             })
         return normalize_lighting_schedule({
             **self._loaded_lighting_schedule,

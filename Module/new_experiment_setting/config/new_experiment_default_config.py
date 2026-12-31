@@ -6,6 +6,7 @@
 """
 import json
 
+from public.config_class.lighting_config import use_new_rgb_protocol
 from public.function.Modbus.Modbus_Type import Modbus_Slave_Ids
 from public.util.json_util import json_util
 
@@ -97,8 +98,31 @@ def get_default_config():
         }}
     """
     wm_config = f""
-    return json.loads(f"{{ {ufc_config}{ugc_config}{zos_config}{enm_config}{dwm_config}{em_config}{wm_config} }}")
-    # return f"{{ {ufc_config} }}"
+    config = json.loads(f"{{ {ufc_config}{ugc_config}{zos_config}{enm_config}{dwm_config}{em_config}{wm_config} }}")
+    if not use_new_rgb_protocol():
+        enm_commands = config[Modbus_Slave_Ids.ENM.value["name"]]["config"]
+        enm_commands[0]["value"].append({
+            "desc": "光照",
+            "refer_value": {
+                "0": {"desc": "开", "value": ["0x00", "0x01", "0xff", "0x00"]},
+                "1": {"desc": "关", "value": ["0x00", "0x01", "0x00", "0x00"]},
+            },
+        })
+        enm_commands.append({
+            "function_code": 6,
+            "desc": "写单个保持寄存器",
+            "value": [
+                {
+                    "desc": label,
+                    "refer_value": {
+                        str(level): {"desc": str(level), "value": ["0x00", register, "0x00", f"0x{level:02x}"]}
+                        for level in range(1, 10)
+                    },
+                }
+                for label, register in (("光照色温", "0x01"), ("光照亮度", "0x02"))
+            ],
+        })
+    return config
 
 
 if __name__ == "__main__":

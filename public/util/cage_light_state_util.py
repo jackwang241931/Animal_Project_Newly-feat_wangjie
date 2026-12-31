@@ -85,6 +85,20 @@ def apply_cage_rgb_light(modbus, command, check=None):
 
 def save_cage_light_state(cage_numbers, rgb_channels):
     rgb_channels = validate_light_channels(rgb_channels)
+    return _save_cage_light_fields(cage_numbers, {
+        "config_0_value_1": "on" if any(rgb_channels) else "off",
+        "rgb_light_channels": list(rgb_channels),
+    })
+
+
+def save_legacy_cage_light_state(cage_numbers, power, color_temperature=None, brightness=None):
+    fields = {"config_0_value_1": "on" if power else "off"}
+    if power:
+        fields.update(config_1_value_0=color_temperature, config_1_value_1=brightness)
+    return _save_cage_light_fields(cage_numbers, fields)
+
+
+def _save_cage_light_fields(cage_numbers, fields):
     saved_cages = []
     for cage_number in _normalize_cage_numbers(cage_numbers):
         config_path = CAGE_CONFIG_DIR / f"cage_{cage_number}_config.json"
@@ -96,8 +110,7 @@ def save_cage_light_state(cage_numbers, rgb_channels):
         if not isinstance(enm_module, dict):
             enm_module = {}
             config_data["ENM"] = enm_module
-        enm_module["config_0_value_1"] = "on" if any(rgb_channels) else "off"
-        enm_module["rgb_light_channels"] = list(rgb_channels)
+        enm_module.update(fields)
 
         _atomic_write_json(config_path, config_data)
         saved_cages.append(cage_number)
