@@ -42,7 +42,8 @@ from Service.UFC_UGC_ZOS_Service.function.o2_compensation import calculate_o2_co
 from public.function.cage_control_commands import build_cage_control_command, build_legacy_lighting_commands
 from Service.flow_control_service import FlowControlService
 from public.function.ufc_flow_control import (
-    confirmed_flow_setpoints, control_options, m1_flow_target, remember_flow_setpoints,
+    confirmed_flow_setpoints, control_options, m1_confirm_pump_after_start, m1_flow_target,
+    remember_flow_setpoints,
 )
 from public.util.project_paths import resolve_project_path
 from public.function.Monitor_data_storage.DataStorage import StorageResult, store_data_with_result, DataItem
@@ -138,6 +139,7 @@ def _gas_session_signature():
         ufc_flow,
         tuple(sorted(confirmed_flow_setpoints(port).items())),
         module_cages,
+        m1_confirm_pump_after_start(config) if enabled else True,
     )
 
 
@@ -220,8 +222,10 @@ def start_gas_session(on_ready=None, on_failed=None):
             global_setting.set_setting("mouse_cages_2byte_str", String_util.array_to_binary_string(list(signature[1])))
             board = None
             if signature[2] and 1 in signature[1]:
-                board = ParallelM1Board(signature[3], lambda message: _send_main_window_status(
-                    "gap_system_running_state", message))
+                board = ParallelM1Board(
+                    signature[3], lambda message: _send_main_window_status("gap_system_running_state", message),
+                    confirm_pump_after_start=signature[7],
+                )
             global_setting.set_setting(BOARD_KEY, board)
             ufc_ugc_zos_thread = controller
             controller.start_gas_session().then(ready).catch(failed)
@@ -3866,6 +3870,7 @@ def start():
             board = ParallelM1Board(
                 m1_flow_target(gas_config),
                 lambda message: _send_main_window_status("gap_system_running_state", message),
+                confirm_pump_after_start=m1_confirm_pump_after_start(gas_config),
             )
         except (TypeError, ValueError) as error:
             _send_main_window_status("start_experiment_failed", f"05-01配置无效：{error}")

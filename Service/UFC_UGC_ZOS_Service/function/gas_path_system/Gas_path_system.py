@@ -424,6 +424,9 @@ class UFC_gas_path_system_start_thread(MyQThread):
                 f"{time_util.get_format_from_time(time.time())} | 启动失败，未选择串口！")
             reject("步骤4失败：未选择串口")
             return
+        require_pump_echo = (
+            self.parallel_m1_board is not None and not self.parallel_m1_board.confirm_pump_after_start
+        )
         self.send_message = {
             'port': port,
             'data': number_util.set_int_to_4_bytes_list("000a00ff"),
@@ -431,20 +434,24 @@ class UFC_gas_path_system_start_thread(MyQThread):
             'function_code': '5',
             'timeout': 1
         }
+        if require_pump_echo:
+            self.send_message['require_matching_response'] = True
         self.send_thread.send_message = self.send_message
         AsyPromise(self.send_thread.Send).then(
             lambda result: self._require_send_success(result, "步骤4 气泵启动")
         ).then(
-            lambda _: AsyPromise(self._start_stabilization, pump_already_on=False)
+            lambda _: AsyPromise(
+                self._start_stabilization, pump_already_on=False, pump_start_acknowledged=require_pump_echo,
+            )
         ).then(
             lambda result: resolve(result)
         ).catch(lambda e: reject(e))
 
-    def _start_stabilization(self, resolve, reject, pump_already_on):
+    def _start_stabilization(self, resolve, reject, pump_already_on, *, pump_start_acknowledged=False):
         if self._reject_if_startup_cancelled(reject):
             return
         if self.parallel_m1_board is not None:
-            self.parallel_m1_board.enable(pump_already_on)
+            self.parallel_m1_board.enable(pump_already_on, pump_start_acknowledged=pump_start_acknowledged)
         self.wait_flow_config_auto_config(resolve, reject)
 
     def wait_flow_config_auto_config(self,resolve, reject):

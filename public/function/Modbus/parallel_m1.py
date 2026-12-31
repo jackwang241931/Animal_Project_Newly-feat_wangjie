@@ -66,9 +66,10 @@ def decode_m1_frame(frame, calculate_crc):
 
 
 class ParallelM1Board:
-    def __init__(self, target_flow, report_status):
+    def __init__(self, target_flow, report_status, *, confirm_pump_after_start=True):
         self.target_flow = flow_value(target_flow, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
         self.report_status = report_status
+        self.confirm_pump_after_start = confirm_pump_after_start
         self._cancelled = Event()
         self._prepared = False
         self._enable_requested = False
@@ -157,15 +158,16 @@ class ParallelM1Board:
         if not self._run_locked(write_setup) and not self.is_stopping():
             self._start_failed("抽笼、旁路或目标流量设置")
 
-    def enable(self, pump_already_on):
-        """Enable the new board after confirming the existing UFC pump is on."""
+    def enable(self, pump_already_on, *, pump_start_acknowledged=False):
+        """Use the UFC pump state, or a matching start echo in test mode."""
         if not self._prepared or self._enable_attempted or self.is_stopping():
             return
         self._enable_requested = True
         self._enable_attempted = True
 
+        skip_pump_poll = not self.confirm_pump_after_start and pump_start_acknowledged
         # Poll outside the serial lock while the pump reports its new state.
-        if not pump_already_on:
+        if not pump_already_on and not skip_pump_poll:
             deadline = monotonic() + PUMP_CONFIRM_TIMEOUT_SECONDS
             while not self.is_stopping():
                 result = self._run_locked(lambda modbus: self._send(modbus, "02", "01", "0000000C"))
@@ -176,12 +178,14 @@ class ParallelM1Board:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     self._start_failed(
-                        "旧UFC气泵状态未确认",
-                        message="旧 UFC 气泵状态未确认，请检查旧 UFC 气泵及通讯",
+                        "UFC 气泵状态未确认",
+                        message="UFC 气泵状态未确认，请检查气泵及通讯",
                     )
                 self._cancelled.wait(min(PUMP_CONFIRM_POLL_SECONDS, remaining))
             if self.is_stopping():
                 return
+        elif not pump_already_on:
+            self._report("UFC 开泵指令已收到匹配回显，按联调配置跳过开泵后的状态复查")
 
         def enable_after_pump_check(modbus):
             enabled = self._write(modbus, "05", "0108FF00") and self._write(modbus, "05", "0104FF00")
