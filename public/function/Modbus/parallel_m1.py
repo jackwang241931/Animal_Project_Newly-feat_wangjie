@@ -134,8 +134,8 @@ class ParallelM1Board:
         finally:
             lock.release()
 
-    def _start_failed(self, step):
-        self._startup_status = f"新板启动未确认，需现场重启（{step}）"
+    def _start_failed(self, step, *, message=None):
+        self._startup_status = message or f"新板启动未确认，需现场重启（{step}）"
         self._report(self._startup_status, failed=True)
         raise RuntimeError(self._startup_status)
 
@@ -175,7 +175,10 @@ class ParallelM1Board:
                         break
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    self._start_failed("旧UFC气泵状态未确认")
+                    self._start_failed(
+                        "旧UFC气泵状态未确认",
+                        message="旧 UFC 气泵状态未确认，请检查旧 UFC 气泵及通讯",
+                    )
                 self._cancelled.wait(min(PUMP_CONFIRM_POLL_SECONDS, remaining))
             if self.is_stopping():
                 return
