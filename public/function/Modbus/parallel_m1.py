@@ -172,6 +172,10 @@ class ParallelM1Board:
         else:
             self._start_failed("获取串口或执行启动指令")
 
+    @property
+    def startup_complete(self):
+        return self._ready and not self.is_stopping() and monotonic() >= self._warmup_until
+
     def set_target_flow(self, value, *, check):
         target = flow_value(value, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
         if not self._ready or monotonic() < self._warmup_until:
