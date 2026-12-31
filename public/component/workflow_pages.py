@@ -4902,7 +4902,7 @@ class LegacyTrajectoryImageGrid(QWidget):
             self._grid.setColumnStretch(column, 1)
 
 class DataAnalysisPage(_BaseWorkflowPage):
-    """P6 behaviour analysis and historical trajectory view."""
+    """Shared analysis logic for the overview and trajectory comparison pages."""
 
     analysis_requested = pyqtSignal()
     analysis_completed = pyqtSignal(bool, str)
@@ -4921,7 +4921,9 @@ class DataAnalysisPage(_BaseWorkflowPage):
         "recognition": {"title": "行为识别统计图", "data": "行为识别数据", "filename": "behavior_recognition"},
         "infrared": {"title": "红外温度折线图", "data": "红外温度数据", "filename": "infrared_temperature"},
     }
-    def __init__(self, context_provider: Any = None, health_source: Any = None, parent=None, historical_source=None, trend_source_provider=None):
+    def __init__(self, context_provider: Any = None, health_source: Any = None, parent=None,
+                 historical_source=None, trend_source_provider=None, *, trajectory_only=False):
+        self._trajectory_only = trajectory_only
         self._historical_source = historical_source if historical_source is not None else HistoricalMonitorSource()
         self._historical_table: Optional[HistoricalMonitorTable] = None
         self._base_context_provider = context_provider
@@ -4950,6 +4952,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._live_snapshot_updated_at: Optional[float] = None
         self._live_snapshot_last_requested_at = 0.0
         self._live_snapshot_interval_seconds = 5.0
+        self._live_snapshot_prefix = "trajectory_live" if trajectory_only else "analysis_live"
         self._live_snapshot_generation = 0
         self._live_snapshot_worker: Optional[LiveDatabaseSnapshotLoader] = None
         self._live_snapshot_error = ""
@@ -4993,13 +4996,22 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._compare_left_channel_series: list[tuple[str, list[tuple[str, float]]]] = []
         self._compare_right_channel_series: list[tuple[str, list[tuple[str, float]]]] = []
         super().__init__(self._selected_experiment_context, self._selected_experiment_health, parent)
-        self._build_ui(); self._enhance_bio_card(); self._animation_timer = QTimer(self); self._animation_timer.setInterval(120); self._animation_timer.timeout.connect(self._advance_animation)
-        self.refresh_experiment_times()
-        self.refresh_trajectory_experiments()
-        self.start_refresh()
+        self._build_ui()
+        self._animation_timer = QTimer(self)
+        self._animation_timer.setInterval(self._trajectory_base_interval_ms)
+        self._animation_timer.timeout.connect(self._advance_animation)
+        if self._trajectory_only:
+            self._analysis_enabled = True
+            self.refresh_trajectory_experiments()
+        else:
+            self._enhance_bio_card()
+            self.refresh_experiment_times()
+            self.start_refresh()
 
     def start_refresh(self) -> None:
         self._background_stopping = False
+        if self._trajectory_only:
+            self.refresh_trajectory_experiments()
         super().start_refresh()
 
     def start_analysis(self) -> bool:
@@ -5114,6 +5126,12 @@ class DataAnalysisPage(_BaseWorkflowPage):
 
     def stop_refresh(self) -> None:
         super().stop_refresh()
+        if self._trajectory_only:
+            self._animation_timer.stop()
+            self._trajectory_animation_active = False
+            for state in self._trajectory_animation_states.values():
+                state["active"] = False
+            self._update_trajectory_play_visibility()
         if self._explicit_analysis_pending:
             # An explicitly requested P6 analysis must finish if the user
             # switches to another workspace while it runs.
@@ -5196,6 +5214,30 @@ class DataAnalysisPage(_BaseWorkflowPage):
         painter.end()
     def _build_ui(self) -> None:
         _scroll, layout = self._canvas()
+        if self._trajectory_only:
+            self._build_trajectory_comparison(layout)
+        else:
+            self._build_overview(layout)
+        layout.addStretch(1)
+
+    def _add_analysis_status(self, row: QHBoxLayout) -> None:
+        self.live_analysis_status_label = QLabel("")
+        self.live_analysis_status_label.setProperty("hint", True)
+        self.live_analysis_status_label.setMinimumWidth(260)
+        row.addWidget(self.live_analysis_status_label)
+        self.analysis_loading_label = QLabel("◴ 加载中…")
+        self.analysis_loading_label.setProperty("chip", True)
+        self.analysis_loading_label.setProperty("tone", "info")
+        self.analysis_loading_label.setVisible(False)
+        row.addWidget(self.analysis_loading_label)
+        self._analysis_loading_frames = ("◴", "◷", "◶", "◵")
+        self._analysis_loading_frame_index = 0
+        self._analysis_loading_timer = QTimer(self)
+        self._analysis_loading_timer.setInterval(110)
+        self._analysis_loading_timer.timeout.connect(self._advance_analysis_loading_spinner)
+        self._analysis_loading_text = "加载中…"
+
+    def _build_overview(self, layout: QVBoxLayout) -> None:
         experiment_row = QHBoxLayout(); experiment_row.setSpacing(8)
         experiment_row.addWidget(QLabel("实验时间"))
         self.experiment_time_combo = QComboBox()
@@ -5212,21 +5254,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
             lambda _checked=False: self.analysis_requested.emit()
         )
         experiment_row.addWidget(self.analysis_start_button)
-        self.live_analysis_status_label = QLabel("")
-        self.live_analysis_status_label.setProperty("hint", True)
-        self.live_analysis_status_label.setMinimumWidth(260)
-        experiment_row.addWidget(self.live_analysis_status_label)
-        self.analysis_loading_label = QLabel("◴ 加载中…")
-        self.analysis_loading_label.setProperty("chip", True)
-        self.analysis_loading_label.setProperty("tone", "info")
-        self.analysis_loading_label.setVisible(False)
-        experiment_row.addWidget(self.analysis_loading_label)
-        self._analysis_loading_frames = ("◴", "◷", "◶", "◵")
-        self._analysis_loading_frame_index = 0
-        self._analysis_loading_timer = QTimer(self)
-        self._analysis_loading_timer.setInterval(110)
-        self._analysis_loading_timer.timeout.connect(self._advance_analysis_loading_spinner)
-        self._analysis_loading_text = "加载中…"
+        self._add_analysis_status(experiment_row)
         self.refresh_experiment_times_button = QPushButton("刷新")
         self.refresh_experiment_times_button.clicked.connect(self.refresh_experiment_times)
         experiment_row.addWidget(self.refresh_experiment_times_button)
@@ -5297,10 +5325,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._legacy_behaviour_widget.setLayout(behaviour_grid)
         self._legacy_behaviour_widget.hide()
 
-        # Multi-channel trajectory analysis.  Each module is independently
-        # selectable, so a user can compare only the views relevant to the
-        # current experiment while all channels remain bound to their own
-        # persisted trajectory tables.
+    def _build_trajectory_comparison(self, layout: QVBoxLayout) -> None:
         trajectory_section = QFrame(); trajectory_section.setProperty("card", True)
         trajectory_layout = QVBoxLayout(trajectory_section); trajectory_layout.setContentsMargins(14, 12, 14, 12); trajectory_layout.setSpacing(8)
         trajectory_title = QLabel("行为、轨迹与红外温度对比"); trajectory_title.setProperty("title", True); trajectory_layout.addWidget(trajectory_title)
@@ -5314,9 +5339,13 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self.trajectory_experiment_combo.currentIndexChanged.connect(self._trajectory_experiment_changed)
         trajectory_experiment_row.addWidget(self.trajectory_experiment_combo, 1)
         self.refresh_trajectory_experiments_button = QPushButton("刷新")
-        self.refresh_trajectory_experiments_button.clicked.connect(self.refresh_trajectory_experiments)
+        self.refresh_trajectory_experiments_button.clicked.connect(self._refresh_trajectory_sources)
         trajectory_experiment_row.addWidget(self.refresh_trajectory_experiments_button)
         trajectory_layout.addLayout(trajectory_experiment_row)
+        status_row = QHBoxLayout()
+        self._add_analysis_status(status_row)
+        status_row.addStretch()
+        trajectory_layout.addLayout(status_row)
         trajectory_layout.addWidget(QLabel("先选择对比模块"))
         module_grid = QGridLayout(); module_grid.setHorizontalSpacing(8); module_grid.setVerticalSpacing(8)
         self.trajectory_module_buttons: dict[str, QPushButton] = {}
@@ -5384,7 +5413,10 @@ class DataAnalysisPage(_BaseWorkflowPage):
             self.trajectory_compare_plots[key] = plot; self.trajectory_compare_cards[key] = card; self._register_zoomable_chart(plot, title)
         self._relayout_trajectory_comparison()
         trajectory_layout.addWidget(self.trajectory_compare_container, 1); layout.addWidget(trajectory_section)
-        layout.addStretch(1)
+        self.compare_export_status = QLabel("")
+        self.compare_export_status.setProperty("hint", True)
+        self.compare_export_status.setWordWrap(True)
+        trajectory_layout.addWidget(self.compare_export_status)
 
     def _live_context_status(self) -> str:
         raw_status = _provider_value(self._base_context_provider).get("experiment_status", "unknown")
@@ -5457,7 +5489,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
     def _cleanup_live_snapshots(self, directory: Path, current_path: Path) -> None:
         try:
             files = sorted(
-                directory.glob("analysis_live_*.db"),
+                directory.glob(f"{self._live_snapshot_prefix}_*.db"),
                 key=lambda item: item.stat().st_mtime,
                 reverse=True,
             )
@@ -5543,7 +5575,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._live_snapshot_last_requested_at = now
         self._live_snapshot_generation += 1
         snapshot_directory = self._live_snapshot_directory(source)
-        snapshot_path = snapshot_directory / f"analysis_live_{int(time.time() * 1000)}.db"
+        snapshot_path = snapshot_directory / f"{self._live_snapshot_prefix}_{int(time.time() * 1000)}.db"
         worker = LiveDatabaseSnapshotLoader(self._live_snapshot_generation, source, str(snapshot_path))
         self._live_snapshot_worker = worker
         worker.loaded.connect(self._live_snapshot_loaded)
@@ -5685,7 +5717,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
         return [(label, path) for _stamp, label, path in fallback]
 
     def _scan_trajectory_experiment_times(self) -> list[tuple[str, str]]:
-        """Return only the legacy trajectory exports for the lower selector."""
+        """List saved experiments with trajectory exports."""
         return [
             (
                 f"{item.started_at:%Y-%m-%d %H:%M:%S.%f}"[:-3] + " · 轨迹 CSV",
@@ -5695,24 +5727,13 @@ class DataAnalysisPage(_BaseWorkflowPage):
         ]
 
     def refresh_trajectory_experiments(self) -> None:
-        """Refresh the trajectory selector without changing monitor Excel."""
+        """Refresh the independent list of live and saved trajectory runs."""
         preferred = self._selected_trajectory_export_path
-        if not self._trajectory_selection_user_set and not preferred:
-            monitor_path = self._selected_experiment_excel_path
-            if not monitor_path:
-                current = self.experiment_time_combo.currentData()
-                monitor_path = str(current or "") if str(current or "").lower().endswith(".xlsx") else None
-            if monitor_path:
-                started = parse_experiment_time(monitor_path)
-                if started is not None:
-                    matched = find_matching_trajectory_export(TRAJECTORY_EXPORT_DIR, started)
-                    preferred = str(matched) if matched is not None else None
-
         records = self._scan_trajectory_experiment_times()
         self.trajectory_experiment_combo.blockSignals(True)
         try:
             self.trajectory_experiment_combo.clear()
-            self.trajectory_experiment_combo.addItem("实时轨迹数据（跟随上方当前实验）", "")
+            self.trajectory_experiment_combo.addItem("实时轨迹数据（当前实验）", "")
             selected_index = 0
             for label, path in records:
                 self.trajectory_experiment_combo.addItem(label, path)
@@ -5722,32 +5743,59 @@ class DataAnalysisPage(_BaseWorkflowPage):
         finally:
             self.trajectory_experiment_combo.blockSignals(False)
 
-        if selected_index > 0:
-            self._selected_trajectory_export_path = str(
-                self.trajectory_experiment_combo.itemData(selected_index)
-            )
-        elif self._trajectory_selection_user_set:
-            self._selected_trajectory_export_path = None
-        else:
-            self._selected_trajectory_export_path = None
+        if preferred and not selected_index:
+            self._trajectory_experiment_changed(0)
+
+    def _refresh_trajectory_sources(self) -> None:
+        self.refresh_trajectory_experiments()
+        if self._selected_trajectory_export_path:
+            if self._selected_experiment_excel_path:
+                self._start_historical_workbook_load(self._selected_experiment_excel_path)
+            else:
+                self._activate_monitor_workbook(self._matching_monitor_workbook_for_trajectory(
+                    self._selected_trajectory_export_path,
+                ))
         self._legacy_trajectory_cache_key = None
         self._legacy_trajectory_cache = None
+        self._analysis_completed_key = None
+        self.refresh()
+        self._schedule_analysis_refresh(force=True)
 
     def _trajectory_experiment_changed(self, _index: int) -> None:
-        self._reset_compare_viewport()
-        self._trajectory_selection_user_set = True
         selected = str(self.trajectory_experiment_combo.currentData() or "")
-        self._selected_trajectory_export_path = selected if selected and os.path.isdir(selected) else None
-        if self._selected_trajectory_export_path:
-            self._activate_monitor_workbook(
-                self._matching_monitor_workbook_for_trajectory(
-                    self._selected_trajectory_export_path
-                )
-            )
+        export_path = selected if selected and os.path.isdir(selected) else None
+        if export_path == self._selected_trajectory_export_path:
+            return
+        self._reset_analysis_for_source_change()
+        self._clear_trajectory_plots()
+        self.compare_export_status.clear()
         self._legacy_trajectory_cache_key = None
         self._legacy_trajectory_cache = None
-        self._reset_trajectory_animation_states()
+        if export_path is None:
+            self._activate_live_analysis()
+            self.compare_export_status.clear()
+            return
+        self._live_analysis_mode = False
+        self._analysis_enabled = True
+        self._trajectory_selection_user_set = True
+        self._selected_trajectory_export_path = export_path
+        self._selected_experiment_selection_path = export_path
+        self._selected_experiment_excel_path = None
+        self._selected_experiment_db_path = ""
+        self._legacy_comparison_cache_key = None
+        self._legacy_comparison_cache = {}
+        self._historical_start_timestamp = 0.0
+        self._historical_table = None
+        self._cancel_historical_workbook_loads()
+        self._historical_source.clear()
+        self._activate_monitor_workbook(self._matching_monitor_workbook_for_trajectory(export_path))
         self.refresh()
+
+    def _clear_trajectory_plots(self) -> None:
+        self._reset_trajectory_animation_states()
+        for module, plot in self.trajectory_compare_plots.items():
+            if module != "recognition":
+                plot.set_series([])
 
     def _matching_monitor_workbook_for_trajectory(self, export_path: str) -> Optional[str]:
         """Return the data/monitor_data workbook belonging to a trajectory run."""
@@ -6052,7 +6100,8 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._set_historical_loading(False)
         if self.isVisible() or self._analysis_enabled:
             self.refresh()
-            self._refresh_compare_chart()
+            if not self._trajectory_only:
+                self._refresh_compare_chart()
             if self._explicit_analysis_pending:
                 self._schedule_analysis_refresh(force=True)
 
@@ -7468,6 +7517,8 @@ class DataAnalysisPage(_BaseWorkflowPage):
 
     def _analysis_request(self) -> tuple[tuple[Any, ...], dict[str, Any]]:
         context = dict(_provider_value(self._context_provider))
+        if self._trajectory_only:
+            return self._trajectory_analysis_request(context)
         trend_page = None
         if callable(self._trend_source_provider):
             try:
@@ -7615,6 +7666,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
         request = {
             "context": context,
             "live_mode": self._live_analysis_mode,
+            "include_trajectory_comparison": False,
             "module": module,
             "trajectory_channels": tuple(self._trajectory_channels),
             "bio_channel": self.selected_channel,
@@ -7644,6 +7696,40 @@ class DataAnalysisPage(_BaseWorkflowPage):
         }
         return key, request
 
+    def _trajectory_analysis_request(self, context: dict[str, Any]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        module = next(iter(self._trajectory_modules), "3d")
+        channels = tuple(sorted(self._trajectory_channels))
+        export = self._selected_trajectory_export_path
+        csv_signature = ()
+        if export:
+            root = Path(export)
+            csv_signature = tuple(
+                self._analysis_file_signature(root / folder / "data" / "trajectory.csv")
+                for channel in channels
+                for folder in (f"cage_{channel}", f"cage{channel}")
+            )
+        historical_signature = self._analysis_file_signature(self._selected_experiment_excel_path)
+        live_window_key = int(time.time() // 5) if self._live_analysis_mode else None
+        key = (
+            self._analysis_file_signature(context.get("experiment_db_path")),
+            historical_signature, csv_signature, self._legacy_comparison_cache_key,
+            live_window_key, export, module, channels,
+        )
+        return key, {
+            "context": context,
+            "live_mode": self._live_analysis_mode,
+            "trajectory_only": True,
+            "module": module,
+            "trajectory_channels": channels,
+            "bio_channel": self.selected_channel,
+            "trajectory_export_path": export,
+            "trajectory_selection_user_set": self._trajectory_selection_user_set,
+            "excel_path": self._selected_experiment_excel_path,
+            "comparison_origin": self._historical_start_timestamp,
+            "comparison_cache": self._legacy_comparison_cache,
+            "compare_refresh_sides": (),
+        }
+
     def _schedule_analysis_refresh(self, force: bool = False) -> None:
         if not self._analysis_enabled or self._background_stopping:
             return
@@ -7653,7 +7739,7 @@ class DataAnalysisPage(_BaseWorkflowPage):
             self._live_snapshot_db_path and os.path.isfile(self._live_snapshot_db_path)
         ):
             return
-        if not hasattr(self, "right_metric") or not hasattr(self, "trajectory_compare_plots"):
+        if not self._trajectory_only and not hasattr(self, "right_metric"):
             return
         key, request = self._analysis_request()
         previous = self._analysis_requested_key
@@ -7741,23 +7827,25 @@ class DataAnalysisPage(_BaseWorkflowPage):
         self._analysis_completed_key = key
         self._analysis_result_success = True
         self._analysis_result_error = ""
-        self._analysis_full_x_range = payload.get("compare_full_x_range")
-        self._compare_axis_cache_keys = dict(payload.get("compare_axis_keys", {}))
-        left, right = payload["compare"]
-        self._display_compare_chart(left, right)
-        module = next(iter(self._trajectory_modules), "3d")
-        if module != "recognition":
-            plot = self.trajectory_compare_plots[module]
-            plot._sleep_segment_multiplier = payload["sleep_multiplier"]
-            plot.set_series(payload["series"])
-            self._relayout_trajectory_comparison()
-        points = payload["bio_points"]
-        self._history_points = points
-        self.heatmap_canvas.set_heatmap(payload["bio_cells"])
-        self.history_canvas.set_points(points)
-        self.metric_labels["main_behavior"].setText(payload["behavior"])
-        activity = payload["activity"]
-        self.metric_labels["heat"].setText(f"{activity:.2f}" if activity is not None else UNKNOWN)
+        if self._trajectory_only:
+            module = next(iter(self._trajectory_modules), "3d")
+            if module != "recognition" and not self._trajectory_animation_active:
+                plot = self.trajectory_compare_plots[module]
+                plot._sleep_segment_multiplier = payload["sleep_multiplier"]
+                plot.set_series(payload["series"])
+                self._relayout_trajectory_comparison()
+        else:
+            self._analysis_full_x_range = payload.get("compare_full_x_range")
+            self._compare_axis_cache_keys = dict(payload.get("compare_axis_keys", {}))
+            left, right = payload["compare"]
+            self._display_compare_chart(left, right)
+            points = payload["bio_points"]
+            self._history_points = points
+            self.heatmap_canvas.set_heatmap(payload["bio_cells"])
+            self.history_canvas.set_points(points)
+            self.metric_labels["main_behavior"].setText(payload["behavior"])
+            activity = payload["activity"]
+            self.metric_labels["heat"].setText(f"{activity:.2f}" if activity is not None else UNKNOWN)
         if self._explicit_analysis_pending:
             status = (
                 "图表已更新，正在读取实验文件…"
@@ -7771,17 +7859,30 @@ class DataAnalysisPage(_BaseWorkflowPage):
                 self._update_live_analysis_status()
 
     def refresh(self) -> None:
+        if self._background_stopping:
+            return
         if self._live_analysis_mode:
-            live_record = self._live_experiment_record()
-            if live_record is not None and hasattr(self, "experiment_time_combo") and self.experiment_time_combo.currentData() != self.LIVE_EXPERIMENT_KEY:
+            if (self._trajectory_only and self._live_snapshot_source_db_path
+                    and not self._live_source_database_path()):
+                self._cancel_live_snapshot_worker(clear_snapshot=True)
+                self._analysis_requested_key = None
+                self._analysis_completed_key = None
+                self._clear_trajectory_plots()
+                self._set_historical_loading(False)
+            if (not self._trajectory_only and self._live_experiment_record() is not None
+                    and self.experiment_time_combo.currentData() != self.LIVE_EXPERIMENT_KEY):
                 self.refresh_experiment_times()
             self._maybe_start_live_snapshot()
         else:
             self._update_live_analysis_status()
+        if self._trajectory_only:
+            self._refresh_analysis_recognition()
+            self._schedule_analysis_refresh()
+            self.refreshed.emit()
+            return
         measurements = self._latest_channel_measurements()
         self._update_bio_card(measurements, [])
         self._update_bio_status()
-        self._refresh_analysis_recognition()
         self.metric_labels["patterns"].setText(f"{len(self._configured_behavior_categories(self.selected_channel))} 类")
         alerts = []
         for item in _health_items(self._health_source):
@@ -7812,7 +7913,9 @@ class _AnalysisWorkContext:
         self._interrupted = interrupted
         self._context_provider = lambda: self._request["context"]
         self._trajectory_channels = set(request["trajectory_channels"])
-        self._requested_channels = self._trajectory_channels | {int(request["bio_channel"])}
+        self._requested_channels = set(self._trajectory_channels)
+        if not request.get("trajectory_only"):
+            self._requested_channels.add(int(request["bio_channel"]))
         self._trajectory_modules = {request["module"]}
         self._live_analysis_mode = bool(request.get("live_mode", False))
         self._trajectory_selection_user_set = bool(request["trajectory_selection_user_set"])
@@ -7933,13 +8036,20 @@ class _AnalysisPreviewLoader(QThread):
             if self.isInterruptionRequested():
                 return
             module = str(self.request["module"])
-            channels = set(self.request["trajectory_channels"]) | {int(self.request["bio_channel"])}
-            records_by_channel = context._trajectory_records_for_channels(
-                {int(self.request["bio_channel"])} if module == "infrared" else channels
-            )
+            trajectory_only = self.request.get("trajectory_only", False)
+            include_trajectory = self.request.get("include_trajectory_comparison", True)
+            channels = set(self.request["trajectory_channels"])
+            bio_channel = int(self.request["bio_channel"])
+            if not trajectory_only:
+                channels.add(bio_channel)
+            if not include_trajectory or module == "infrared":
+                channels = {bio_channel} if not trajectory_only else set()
+            if trajectory_only and module == "recognition":
+                channels = set()
+            records_by_channel = context._trajectory_records_for_channels(channels) if channels else {}
             if self.isInterruptionRequested():
                 return
-            bio_records = records_by_channel.get(int(self.request["bio_channel"]), [])
+            bio_records = [] if trajectory_only else records_by_channel.get(bio_channel, [])
             bio_points = [item["point"] for item in bio_records]
             bio_preview = extrema_preview(bio_points, 3000, (0, 1, 2))
             cells: dict[tuple[int, int], int] = {}
@@ -7953,12 +8063,12 @@ class _AnalysisPreviewLoader(QThread):
                     cell = (int((x - min_x) / span_x * 9), int((y - min_y) / span_y * 9))
                     cells[cell] = cells.get(cell, 0) + 1
             behavior = MachineVisionPage._classify(
-                bio_records[-4:], self.request["behavior_categories"]
+                bio_records[-4:], self.request.get("behavior_categories", ())
             )
             activity = sum(math.dist(a, b) for a, b in zip(bio_points, bio_points[1:]))
             series: list[tuple[str, Any]] = []
             sleep_multiplier = 1
-            if module == "infrared":
+            if include_trajectory and module == "infrared":
                 if context._live_analysis_mode:
                     live_temperature = context._metric_channel_series(
                         set(self.request["trajectory_channels"]),
@@ -7980,7 +8090,7 @@ class _AnalysisPreviewLoader(QThread):
                             if math.isfinite(float(elapsed)) and math.isfinite(float(value))
                         ]
                         series.append((f"CH{channel:02d}", extrema_preview(values, 3000)))
-            elif module != "recognition":
+            elif include_trajectory and module != "recognition":
                 for channel in sorted(self.request["trajectory_channels"]):
                     records = records_by_channel.get(channel, [])
                     label = f"CH{channel:02d}"
@@ -8077,7 +8187,7 @@ class _AnalysisCsvExporter(QThread):
                 if self.kind == "compare":
                     rows = self._write_comparison(context, writer)
                 elif self.kind == "infrared":
-                    rows = self._write_infrared(writer, channels)
+                    rows = self._write_infrared(context, writer, channels)
                 else:
                     rows = self._write_trajectory(context, writer, channels)
             if self.isInterruptionRequested():
@@ -8142,8 +8252,17 @@ class _AnalysisCsvExporter(QThread):
             ])
         return count
 
-    def _write_infrared(self, writer: Any, channels: set[int]) -> int:
+    def _write_infrared(self, context: _AnalysisWorkContext, writer: Any, channels: set[int]) -> int:
         writer.writerow(["通道", "采集时间", "红外最高温度(°C)"])
+        if context._live_analysis_mode:
+            count = 0
+            for label, series in context._metric_channel_series(channels, 3, time_range=_live_analysis_time_range()):
+                for stamp, value in series:
+                    if self.isInterruptionRequested():
+                        return 0
+                    writer.writerow([label, stamp, value])
+                    count += 1
+            return count
         origin = float(self.request["comparison_origin"])
         comparison = self.request["comparison_cache"]
         count = 0

@@ -216,13 +216,12 @@ class AnalysisSidebar(QFrame):
         QPushButton#analysisSubNavItem{border:0;background:transparent;text-align:left;padding:6px 12px 6px 30px;color:#526d89;border-radius:8px;font-size:14px;min-height:32px}
         QPushButton#analysisSubNavItem:hover{background:#e8f1fa}
         QPushButton#analysisSubNavItem:checked{background:#2788d6;color:#ffffff;font-weight:700}
-        QWidget#analysisDataViewRow{background:transparent;border-radius:8px}
-        QWidget#analysisDataViewRow[active="true"]{background:#2788d6}
-        QWidget#analysisDataViewRow:hover{background:#e8f1fa}
-        QWidget#analysisDataViewRow[active="true"]:hover{background:#2788d6}
-        QPushButton#analysisDataView{border:0;background:transparent;text-align:left;padding:6px 14px;color:#526d89;border-radius:8px;font-size:14px;min-height:32px}
-        QPushButton#analysisDataView:hover{background:transparent}
-        QPushButton#analysisDataView:checked{background:transparent;color:#ffffff;font-weight:700}
+        QWidget#analysisNavRow{background:transparent;border-radius:8px}
+        QWidget#analysisNavRow[active="true"]{background:#2788d6}
+        QWidget#analysisNavRow:hover{background:#e8f1fa}
+        QWidget#analysisNavRow[active="true"]:hover{background:#2788d6}
+        QWidget#analysisNavRow QPushButton#analysisNavItem:hover{background:transparent}
+        QWidget#analysisNavRow QPushButton#analysisNavItem:checked{background:transparent}
         QToolButton#analysisExpandButton{border:0;background:transparent;color:#526d89;border-radius:8px;min-width:36px;min-height:32px;font-size:17px}
         QToolButton#analysisExpandButton:hover{background:transparent}
         QToolButton#analysisExpandButton[expanded="true"]{color:#526d89;background:transparent}
@@ -274,50 +273,44 @@ class AnalysisSidebar(QFrame):
 
         self.workflow_buttons = {}
         self.buttons = {}
-        for step, title in ((1, "系统状态"), (2, "实验配置"), (3, "实验控制")):
+        for step, title in ((1, "系统状态"), (2, "实验配置"), (3, "实验控制"),
+                            (4, "数据查看"), (5, "机器视觉")):
             button = self._workflow_button(step, title)
             layout.addWidget(button)
 
-        self.data_view_row = QWidget(self)
-        self.data_view_row.setObjectName("analysisDataViewRow")
-        self.data_view_row.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.data_view_row.setSizePolicy(
+        self.analysis_row = QWidget(self)
+        self.analysis_row.setObjectName("analysisNavRow")
+        self.analysis_row.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.analysis_row.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Fixed,
         )
-        data_view_layout = QHBoxLayout(self.data_view_row)
-        data_view_layout.setContentsMargins(0, 0, 0, 0)
-        data_view_layout.setSpacing(0)
-        self.data_view_button = QPushButton("▤    数据查看", self.data_view_row)
-        self.data_view_button.setObjectName("analysisDataView")
-        self.data_view_button.setCheckable(True)
-        self.data_view_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.data_view_button.clicked.connect(
-            lambda _checked=False: self.workflow_requested.emit(4)
-        )
-        data_view_layout.addWidget(self.data_view_button, 1)
-        self.data_view_arrow = QToolButton(self.data_view_row)
-        self.data_view_arrow.setObjectName("analysisExpandButton")
-        self.data_view_arrow.setText("›")
-        self.data_view_arrow.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.data_view_arrow.setFixedWidth(36)
-        self.data_view_arrow.setToolTip("展开或收起数据分析子项")
-        self.data_view_arrow.clicked.connect(self._toggle_data_view)
-        data_view_layout.addWidget(self.data_view_arrow)
-        self.workflow_buttons[4] = self.data_view_button
-        layout.addWidget(self.data_view_row)
+        analysis_layout = QHBoxLayout(self.analysis_row)
+        analysis_layout.setContentsMargins(0, 0, 0, 0)
+        analysis_layout.setSpacing(0)
+        analysis_layout.addWidget(self._workflow_button(6, "数据分析"), 1)
+        self.analysis_arrow = QToolButton(self.analysis_row)
+        self.analysis_arrow.setObjectName("analysisExpandButton")
+        self.analysis_arrow.setText("›")
+        self.analysis_arrow.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.analysis_arrow.setFixedWidth(36)
+        self.analysis_arrow.setToolTip("展开或收起数据分析子项")
+        self.analysis_arrow.clicked.connect(self._toggle_analysis)
+        analysis_layout.addWidget(self.analysis_arrow)
+        layout.addWidget(self.analysis_row)
 
-        self.children = QWidget()
-        self.children.setSizePolicy(
+        self.analysis_children = QWidget(self)
+        self.analysis_children.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Maximum,
         )
-        sub = QVBoxLayout(self.children)
+        sub = QVBoxLayout(self.analysis_children)
         sub.setContentsMargins(0, 0, 0, 0)
         sub.setSpacing(3)
-        nav_marks = {"weight": "⚖", "food": "▤", "water": "◉"}
-        for kind in ("weight", "food", "water"):
-            button = QPushButton(f"{nav_marks[kind]}    {LABELS[kind]}数据", self.children)
+        entries = (("overview", "综合分析"), ("weight", "称重分析"), ("food", "饮食分析"),
+                   ("water", "饮水分析"), ("trajectory", "行为·轨迹·红外对比"))
+        for kind, title in entries:
+            button = QPushButton(title, self.analysis_children)
             button.setObjectName("analysisSubNavItem")
             button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -328,17 +321,12 @@ class AnalysisSidebar(QFrame):
             button.clicked.connect(lambda checked=False, k=kind: self.requested.emit(k))
             sub.addWidget(button)
             self.buttons[kind] = button
-        self.children.hide()
-        layout.addWidget(self.children)
-
-        button = self._workflow_button(5, "机器视觉")
-        layout.addWidget(button)
-        button = self._workflow_button(6, "数据分析")
-        layout.addWidget(button)
+        self.analysis_children.hide()
+        layout.addWidget(self.analysis_children)
         layout.addStretch()
 
     def _workflow_button(self, step, title):
-        icons = {1: "◉", 2: "⚙", 3: "▶", 5: "◈", 6: "◧"}
+        icons = {1: "◉", 2: "⚙", 3: "▶", 4: "▤", 5: "◈", 6: "◧"}
         button = QPushButton(f"{icons.get(step, '')}    {title}", self)
         button.setObjectName("analysisNavItem")
         button.setCheckable(True)
@@ -354,35 +342,31 @@ class AnalysisSidebar(QFrame):
         self.workflow_buttons[step] = button
         return button
 
-    def _set_data_view_expanded(self, expanded):
-        self.children.setVisible(expanded)
-        self.data_view_arrow.setText("⌄" if expanded else "›")
-        self.data_view_arrow.setProperty("expanded", expanded)
-        self.data_view_arrow.setProperty("active", self.data_view_button.isChecked())
-        self.data_view_arrow.style().unpolish(self.data_view_arrow)
-        self.data_view_arrow.style().polish(self.data_view_arrow)
+    def _set_analysis_expanded(self, expanded):
+        self.analysis_children.setVisible(expanded)
+        self.analysis_arrow.setText("⌄" if expanded else "›")
+        self.analysis_arrow.setProperty("expanded", expanded)
+        self.analysis_arrow.setProperty("active", self.workflow_buttons[6].isChecked())
+        self.analysis_arrow.style().unpolish(self.analysis_arrow)
+        self.analysis_arrow.style().polish(self.analysis_arrow)
 
-    def _toggle_data_view(self):
-        self._set_data_view_expanded(not self.children.isVisible())
+    def _toggle_analysis(self):
+        self._set_analysis_expanded(self.analysis_children.isHidden())
 
     def set_active_step(self, step, kind=None):
         step = int(step or 0)
         for item_step, button in self.workflow_buttons.items():
-            if item_step != 4:
-                button.setChecked(item_step == step)
-        self.data_view_button.setChecked(step == 4 or kind in self.buttons)
-        self.data_view_row.setProperty(
-            "active", step == 4 or kind in self.buttons
-        )
-        self.data_view_row.style().unpolish(self.data_view_row)
-        self.data_view_row.style().polish(self.data_view_row)
-        self._set_data_view_expanded(step == 4 or kind in self.buttons)
+            button.setChecked(item_step == step)
+        self.analysis_row.setProperty("active", step == 6)
+        self.analysis_row.style().unpolish(self.analysis_row)
+        self.analysis_row.style().polish(self.analysis_row)
+        self._set_analysis_expanded(step == 6)
         for name, button in self.buttons.items():
-            button.setChecked(name == kind)
+            button.setChecked(step == 6 and name == (kind or "overview"))
 
     def set_active(self, kind=None):
         """Compatibility helper for callers that only know the analysis kind."""
-        self.set_active_step(4, kind)
+        self.set_active_step(6, kind)
 
 
 class AnalysisWorker(QThread):

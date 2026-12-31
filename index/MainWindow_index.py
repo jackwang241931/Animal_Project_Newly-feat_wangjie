@@ -805,10 +805,11 @@ class MainWindow_Index(ThemedWindow):
 
         # Historical imports continue across page navigation, but must finish
         # or acknowledge cancellation before their Qt owner is released.
-        analysis_page = getattr(self, "data_analysis_page", None)
-        if analysis_page is not None and not analysis_page.shutdown_background_tasks(timeout_ms):
-            logger.error("历史数据加载线程未能在退出前结束")
-            success = False
+        for name in ("data_analysis_page", "trajectory_analysis_page"):
+            analysis_page = getattr(self, name, None)
+            if analysis_page is not None and not analysis_page.shutdown_background_tasks(timeout_ms):
+                logger.error(f"{name} 后台任务未能在退出前结束")
+                success = False
         weighing_page = getattr(self, "weighing_analysis_page", None)
         if weighing_page is not None and not weighing_page.shutdown_background_tasks(timeout_ms):
             logger.error("称重分析后台任务未能在退出前结束")
@@ -1497,7 +1498,7 @@ class MainWindow_Index(ThemedWindow):
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(8)
         self.analysis_sidebar = AnalysisSidebar(self.analysis_body)
-        self.analysis_sidebar.requested.connect(self.show_weighing_analysis_page)
+        self.analysis_sidebar.requested.connect(self._show_analysis_subpage)
         self.analysis_sidebar.workflow_requested.connect(self.navigate_workflow_step)
         body_layout.addWidget(self.analysis_sidebar)
         self.analysis_content = QWidget(self.analysis_body)
@@ -1512,8 +1513,12 @@ class MainWindow_Index(ThemedWindow):
         self._refresh_global_workflow_status()
 
     def _sync_analysis_sidebar(self, _index=None):
-        page = getattr(self, "weighing_analysis_page", None)
-        kind = page.kind if page is not None and self.tab_widget.currentWidget() is page else None
+        current = self.tab_widget.currentWidget()
+        kind = None
+        if current is not None and current is getattr(self, "weighing_analysis_page", None):
+            kind = current.kind
+        elif current is not None and current is getattr(self, "trajectory_analysis_page", None):
+            kind = "trajectory"
         step = getattr(self.workflow_shell, "_active_step", 1)
         self.analysis_sidebar.set_active_step(step, kind)
 
@@ -1747,9 +1752,25 @@ class MainWindow_Index(ThemedWindow):
         self._workflow_initial_route_pending = False
         page = self._ensure_weighing_analysis_page()
         page.set_kind(kind)
-        self._show_workflow_page(page, 4)
-        self.analysis_sidebar.set_active_step(4, kind)
+        self._show_workflow_page(page, 6)
         self._sync_analysis_experiment_selection()
+
+    def _show_analysis_subpage(self, kind):
+        self._workflow_initial_route_pending = False
+        if kind == "overview":
+            self.show_data_analysis_page()
+        elif kind == "trajectory":
+            page = self._cached_workflow_page("trajectory_analysis_page")
+            if page is None:
+                page = DataAnalysisPage(
+                    context_provider=self._system_status_context,
+                    parent=self.tab_widget,
+                    trajectory_only=True,
+                )
+                self.trajectory_analysis_page = page
+            self._show_workflow_page(page, 6)
+        else:
+            self.show_weighing_analysis_page(kind)
 
     def sync_workflow_step_for_legacy_menu(self, menu_id):
         """Keep a legacy menu selection aligned with the persistent shell."""
@@ -2632,7 +2653,7 @@ class MainWindow_Index(ThemedWindow):
                     stop_refresh()
                 widget.deleteLater()
         for attr in ("system_status_page", "experiment_config_page", "experiment_control_page",
-                     "data_view_page", "machine_vision_page", "data_analysis_page"):
+                     "data_view_page", "machine_vision_page", "data_analysis_page", "trajectory_analysis_page"):
             setattr(self, attr, None)
         self.active_module_widgets.clear()
 
@@ -2739,13 +2760,8 @@ class MainWindow_Index(ThemedWindow):
             self.tab_widget.addTab(page, "")
         self.tab_widget.tabBar().hide()
         self.workflow_shell.set_active_step(step)
-        kind = (
-            page.kind
-            if page is getattr(self, "weighing_analysis_page", None)
-            else None
-        )
-        self.analysis_sidebar.set_active_step(step, kind)
         self.tab_widget.setCurrentWidget(page)
+        self._sync_analysis_sidebar()
         page.show()
         start_refresh = getattr(page, "start_refresh", None)
         if callable(start_refresh):
