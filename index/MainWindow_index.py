@@ -1757,9 +1757,7 @@ class MainWindow_Index(ThemedWindow):
 
     def _show_analysis_subpage(self, kind):
         self._workflow_initial_route_pending = False
-        if kind == "overview":
-            self.show_data_analysis_page()
-        elif kind == "trajectory":
+        if kind == "trajectory":
             page = self._cached_workflow_page("trajectory_analysis_page")
             if page is None:
                 page = DataAnalysisPage(

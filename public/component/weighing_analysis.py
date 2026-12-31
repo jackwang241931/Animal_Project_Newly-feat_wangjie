@@ -307,7 +307,7 @@ class AnalysisSidebar(QFrame):
         sub = QVBoxLayout(self.analysis_children)
         sub.setContentsMargins(0, 0, 0, 0)
         sub.setSpacing(3)
-        entries = (("overview", "综合分析"), ("weight", "称重分析"), ("food", "饮食分析"),
+        entries = (("weight", "称重分析"), ("food", "饮食分析"),
                    ("water", "饮水分析"), ("trajectory", "行为·轨迹·红外对比"))
         for kind, title in entries:
             button = QPushButton(title, self.analysis_children)
@@ -362,7 +362,7 @@ class AnalysisSidebar(QFrame):
         self.analysis_row.style().polish(self.analysis_row)
         self._set_analysis_expanded(step == 6)
         for name, button in self.buttons.items():
-            button.setChecked(step == 6 and name == (kind or "overview"))
+            button.setChecked(step == 6 and name == kind)
 
     def set_active(self, kind=None):
         """Compatibility helper for callers that only know the analysis kind."""
