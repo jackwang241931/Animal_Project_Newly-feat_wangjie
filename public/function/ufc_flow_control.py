@@ -81,11 +81,6 @@ def m1_flow_target(config):
     return flow_value(raw_value, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
 
 
-def m1_confirm_pump_after_start(config):
-    value = (config or {}).get("PARALLEL_M1", {}).get("confirm_pump_after_start", True)
-    return str(value).partition(";")[0].strip().lower() not in {"false", "0", "no", "off"}
-
-
 def remember_m1_flow_target(target):
     config = dict(global_setting.get_setting("UFC_UGC_ZOS_config", {}) or {})
     config["PARALLEL_M1"] = {**config.get("PARALLEL_M1", {}), "target_flow_ml_min": target}

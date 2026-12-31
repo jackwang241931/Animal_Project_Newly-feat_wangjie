@@ -9,15 +9,12 @@ from time import monotonic
 from loguru import logger
 
 from public.config_class.global_setting import global_setting
-from public.function.Modbus.response_match import matches_ufc_status_response
 from public.function.ufc_flow_control import MAX_M1_FLOW, MIN_M1_FLOW, flow_value
 
 
 BOARD_KEY = "parallel_m1_board"
 BOARD_SOURCE = "05-01"
 STARTUP_WARMUP_SECONDS = 60.0
-PUMP_CONFIRM_TIMEOUT_SECONDS = 10.0
-PUMP_CONFIRM_POLL_SECONDS = 1.0
 M1_EPOCH_COLUMNS = (
     ("m1_gas_source", "M1气体来源", " TEXT "),
     ("m1_gas_status", "M1气体采集状态", " TEXT "),
@@ -66,13 +63,11 @@ def decode_m1_frame(frame, calculate_crc):
 
 
 class ParallelM1Board:
-    def __init__(self, target_flow, report_status, *, confirm_pump_after_start=True):
+    def __init__(self, target_flow, report_status):
         self.target_flow = flow_value(target_flow, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
         self.report_status = report_status
-        self.confirm_pump_after_start = confirm_pump_after_start
         self._cancelled = Event()
         self._prepared = False
-        self._enable_requested = False
         self._enable_attempted = False
         self._ready = False
         self._warmup_until = 0.0
@@ -135,14 +130,10 @@ class ParallelM1Board:
         finally:
             lock.release()
 
-    def _start_failed(self, step, *, message=None):
-        self._startup_status = message or f"新板启动未确认，需现场重启（{step}）"
+    def _start_failed(self, step):
+        self._startup_status = f"新板启动未确认，需现场重启（{step}）"
         self._report(self._startup_status, failed=True)
         raise RuntimeError(self._startup_status)
-
-    @property
-    def startup_complete(self):
-        return self._ready and not self.is_stopping() and monotonic() >= self._warmup_until
 
     def prepare(self):
         """After the legacy reference setpoint and before starting the pump."""
@@ -158,43 +149,20 @@ class ParallelM1Board:
         if not self._run_locked(write_setup) and not self.is_stopping():
             self._start_failed("抽笼、旁路或目标流量设置")
 
-    def enable(self, pump_already_on, *, pump_start_acknowledged=False):
-        """Use the UFC pump state, or a matching start echo in test mode."""
+    def enable(self):
+        """Enable 05-01 after the UFC startup step finishes."""
         if not self._prepared or self._enable_attempted or self.is_stopping():
             return
-        self._enable_requested = True
         self._enable_attempted = True
 
-        skip_pump_poll = not self.confirm_pump_after_start and pump_start_acknowledged
-        # Poll outside the serial lock while the pump reports its new state.
-        if not pump_already_on and not skip_pump_poll:
-            deadline = monotonic() + PUMP_CONFIRM_TIMEOUT_SECONDS
-            while not self.is_stopping():
-                result = self._run_locked(lambda modbus: self._send(modbus, "02", "01", "0000000C"))
-                if result:
-                    response, ok, _ = result
-                    if ok and matches_ufc_status_response(response) and response[3] & 0x04:
-                        break
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    self._start_failed(
-                        "UFC 气泵状态未确认",
-                        message="UFC 气泵状态未确认，请检查气泵及通讯",
-                    )
-                self._cancelled.wait(min(PUMP_CONFIRM_POLL_SECONDS, remaining))
-            if self.is_stopping():
-                return
-        elif not pump_already_on:
-            self._report("UFC 开泵指令已收到匹配回显，按联调配置跳过开泵后的状态复查")
-
-        def enable_after_pump_check(modbus):
+        def enable_board(modbus):
             enabled = self._write(modbus, "05", "0108FF00") and self._write(modbus, "05", "0104FF00")
             if enabled:
                 self._warmup_until = monotonic() + STARTUP_WARMUP_SECONDS
             self._ready = enabled
             return "enabled" if enabled else "write_failed"
 
-        result = self._run_locked(enable_after_pump_check)
+        result = self._run_locked(enable_board)
         if self.is_stopping():
             return
         if result == "write_failed":
@@ -203,11 +171,6 @@ class ParallelM1Board:
             self._report(f"05-01 已启动，M1目标流量 {self.target_flow} mL/min")
         else:
             self._start_failed("获取串口或执行启动指令")
-
-    def confirm_pump_on(self):
-        """Continue a pending startup when the periodic UFC check reports the pump on."""
-        if self._enable_requested:
-            self.enable(pump_already_on=True)
 
     def set_target_flow(self, value, *, check):
         target = flow_value(value, minimum=MIN_M1_FLOW, maximum=MAX_M1_FLOW)
@@ -234,8 +197,6 @@ class ParallelM1Board:
         return self._calibration_q1 is not None
 
     def begin_calibration(self, *, reduce_flow):
-        if not self._ready and self._enable_requested and not self._enable_attempted:
-            self.enable(pump_already_on=False)
         if not self._ready or self.is_stopping():
             raise RuntimeError(f"05-01 无法进入校准：{self._startup_status}")
 

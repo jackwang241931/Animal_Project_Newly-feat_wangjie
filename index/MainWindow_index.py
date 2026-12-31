@@ -50,7 +50,6 @@ from public.entity.MyQThread import MyQThread
 from public.entity.enum.Public_Enum import BaseInterfaceType, AppState, Tutorial_Type
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Modbus.New_Mod_Bus import ModbusRTUMasterNew
-from public.function.gas_session_state import GAS_SESSION_STATES
 from public.function.promise.AsyPromise import AsyPromise
 from public.function.ufc_flow_control import remember_m1_flow_target
 from public.system_health import ExperimentRunState, HealthPolicy, HealthState, HealthStore
@@ -214,8 +213,6 @@ class read_queue_data_Thread(MyQThread):
     operation_progress_signal = pyqtSignal(int, str)
     calibration_event_signal = pyqtSignal(str)
     standalone_calibration_response_signal = pyqtSignal(object)
-    gas_session_state_signal = pyqtSignal(object)
-    gas_session_prepared_signal = pyqtSignal(object)
     # Calibration detail widgets are QWidgets and must only be touched from
     # the GUI thread.  The queue reader runs in a worker thread, so it emits a
     # small description of the update instead of calling the dialog directly.
@@ -283,10 +280,6 @@ class read_queue_data_Thread(MyQThread):
                                 str(previous_state),
                                 owner,
                             )
-                    case "gas_session_state_changed":
-                        self.gas_session_state_signal.emit(message.data)
-                    case "gas_session_prepared":
-                        self.gas_session_prepared_signal.emit(message.data)
                     case "gap_system_running_state":
                         if message.data  and self.window:
                             # Zero/span shutdown messages are also published on
@@ -1168,8 +1161,6 @@ class MainWindow_Index(ThemedWindow):
         read_queue_data_thread.standalone_calibration_response_signal.connect(
             self._on_standalone_calibration_response
         )
-        read_queue_data_thread.gas_session_state_signal.connect(self._on_gas_session_state_changed)
-        read_queue_data_thread.gas_session_prepared_signal.connect(self._on_gas_session_prepared)
         read_queue_data_thread.calibration_detail_update_signal.connect(
             self._on_calibration_detail_update
         )
@@ -3705,29 +3696,10 @@ class MainWindow_Index(ThemedWindow):
         global_setting.set_setting("startup_calibration_mode", mode)
         global_setting.set_setting("is_auto_calibration", mode != "none")
         now = time_util.get_format_from_time(time.time())
-        if global_setting.get_setting("gas_session_state", "stopped") != "ready":
-            queue.put(ObjectQueueItem(origin="MainWindow_Index", to="main_monitor_data",
-                                      title="set_port", data=port, time=now))
+        queue.put(ObjectQueueItem(origin="MainWindow_Index", to="main_monitor_data",
+                                  title="set_port", data=port, time=now))
         queue.put(ObjectQueueItem(origin="MainWindow_Index", to="main_monitor_data",
                                   title="set_experiment_basic_config", data=config, time=now))
-
-    def _on_gas_session_state_changed(self, payload):
-        if not isinstance(payload, dict):
-            return
-        state = payload.get("state")
-        if isinstance(state, str) and state in GAS_SESSION_STATES:
-            global_setting.set_setting("gas_session_state", state)
-            global_setting.set_setting("gas_session_can_close", payload.get("can_close") is True)
-
-    def _on_gas_session_prepared(self, result):
-        if not getattr(self, "_gas_prepare_pending", False):
-            return
-        self._gas_prepare_pending = False
-        if not isinstance(result, dict) or not result.get("success"):
-            self._reject_experiment_start(result.get("message", "气路启动失败") if isinstance(result, dict) else "气路启动失败")
-            return
-        self._gas_prepared_for_experiment = True
-        self.start_experiment()
 
     def _resolve_startup_calibration_mode_for_start(self):
         """Preserve the calibration mode selected after the device check."""
@@ -3745,10 +3717,6 @@ class MainWindow_Index(ThemedWindow):
         return mode
 
     def start_experiment(self):
-        if getattr(self, "_gas_prepare_pending", False):
-            return
-        gas_prepared = getattr(self, "_gas_prepared_for_experiment", False)
-        self._gas_prepared_for_experiment = False
 
         # ★ 重置上一次实验残留的临时提示状态，确保从绿色开始
         MainWindow_Index._reset_workflow_runtime_log(self)
@@ -3788,18 +3756,8 @@ class MainWindow_Index(ThemedWindow):
             self._reject_experiment_start(gas_selection["message"])
             return
         gas_enabled = bool(not environment_only and gas_selection["enabled"])
-        gas_state = global_setting.get_setting("gas_session_state", "stopped")
         if gas_enabled and not global_setting.get_setting("air_modules_all_valid", False):
             self._reject_experiment_start("请先完成 UFC、UGC、ZOS 检测。")
-            return
-        if gas_enabled and gas_state not in {"stopped", "ready"}:
-            self._reject_experiment_start("气路正在处理或状态未确认，请等待或检查设备。")
-            return
-        if gas_enabled and gas_prepared and gas_state != "ready":
-            self._reject_experiment_start("气路状态已改变，请重新开始实验。")
-            return
-        if not gas_enabled and global_setting.get_setting("gas_session_state", "stopped") != "stopped":
-            self._reject_experiment_start("请先关闭正在运行的气路。")
             return
         behavior_enabled = bool(
             not environment_only and self._experiment_feature_enabled("behavior")
@@ -3840,23 +3798,6 @@ class MainWindow_Index(ThemedWindow):
             self._confirm_workflow_device_config(port, send_message_queue)
         except Exception as error:
             self._reject_experiment_start(f"确认设备配置未发送成功：{error}")
-            return
-
-        if gas_enabled and not gas_prepared:
-            if getattr(self, "_gas_prepare_pending", False):
-                return
-            self._gas_prepare_pending = True
-            try:
-                send_message_queue.put(ObjectQueueItem(
-                    origin="MainWindow_Index", to="main_monitor_data",
-                    title="prepare_gas_for_experiment", data=None,
-                    time=time_util.get_format_from_time(time.time()),
-                ))
-            except Exception as error:
-                self._gas_prepare_pending = False
-                self._reject_experiment_start(f"气路启动请求发送失败：{error}")
-                return
-            self.status_bar.update_tip("正在启动气路，完成后将继续启动实验。")
             return
 
         self.setEnabled(False)

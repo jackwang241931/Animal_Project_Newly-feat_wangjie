@@ -87,7 +87,7 @@ from public.util.epoch_display import (
     visible_epoch_columns,
 )
 from public.util.consumption import load_consumption_baselines
-from public.util.experiment_module_selection import channel_module_enabled, gas_module_selection
+from public.util.experiment_module_selection import channel_module_enabled
 from public.function.weight.weight_preprocessing import has_weight_preprocessing, project_weight_rows, SAMPLE_TABLE
 from public.function.weight.analysis_queries import dashboard_payload
 from Module.mouse_trajectory.paths import EXPORT_DIR as TRAJECTORY_EXPORT_DIR
@@ -751,7 +751,7 @@ class ExperimentControlPage(_BaseWorkflowPage):
         self.stop_standalone_calibration_button = QPushButton("停止独立校准")
         self.stop_standalone_calibration_button.setObjectName("danger")
         self.stop_standalone_calibration_button.setToolTip(
-            "结束当前独立校准，气路保持运行"
+            "立即终止当前独立校准，并执行结束校准、关闭气路和关泵流程"
         )
         for button in (self.start_button, self.stop_button):
             button.setMinimumSize(96, 32)
@@ -801,7 +801,7 @@ class ExperimentControlPage(_BaseWorkflowPage):
         )
         for index, (kind, label) in enumerate(standalone_specs):
             button = QPushButton(label)
-            button.setToolTip(f"自动确认气路启动后执行{label}")
+            button.setToolTip(f"只执行{label}，完成后关闭气路，不启动实验")
             button.clicked.connect(
                 lambda _checked=False, selected_kind=kind: self._start_standalone_calibration(
                     selected_kind
@@ -1160,9 +1160,6 @@ class ExperimentControlPage(_BaseWorkflowPage):
         if global_setting.get_setting("environment_module_only", False):
             self.operation_hint.setText("仅环境模块模式不运行气路，无法执行独立校准。")
             return False
-        if global_setting.get_setting("gas_session_state", "stopped") not in {"stopped", "ready"}:
-            self.operation_hint.setText("气路正在处理或状态未确认，请等待或检查设备。")
-            return False
         if not global_setting.get_setting("air_modules_all_valid", False):
             self.operation_hint.setText("请先确认串口并完成检测，UFC、UGC、ZOS全部通过后再校准。")
             return False
@@ -1192,19 +1189,18 @@ class ExperimentControlPage(_BaseWorkflowPage):
         if QMessageBox.question(
                 self,
                 f"确认{label}",
-                f"本次只执行{label}，完成后保持气路运行，不会启动实验。是否继续？",
+                f"本次只执行{label}，完成后关闭气路，不会启动实验。是否继续？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
-        if global_setting.get_setting("gas_session_state", "stopped") == "stopped":
-            try:
-                self.main_window._confirm_workflow_device_config(
-                    global_setting.get_setting("port"), global_setting.get_setting("send_message_queue")
-                )
-            except Exception as error:
-                self.operation_hint.setText(f"确认设备配置失败：{error}")
-                return
+        try:
+            self.main_window._confirm_workflow_device_config(
+                global_setting.get_setting("port"), global_setting.get_setting("send_message_queue")
+            )
+        except Exception as error:
+            self.operation_hint.setText(f"确认设备配置失败：{error}")
+            return
         if not self._open_calibration_details(f"standalone_{kind}", new_standalone_run=True):
             return
         # The GUI queue reader uses this flag to mirror every gas-path message
@@ -1250,7 +1246,7 @@ class ExperimentControlPage(_BaseWorkflowPage):
             f"正在终止{label}并执行安全收尾",
         )
         self.operation_hint.setText(
-            "停止请求已发送；正在结束当前校准，气路保持运行。"
+            "停止请求已发送；正在结束当前校准并关闭气路、气泵，请勿再次操作。"
         )
         self._update_calibration_buttons()
 
@@ -1286,7 +1282,7 @@ class ExperimentControlPage(_BaseWorkflowPage):
                 f"正在终止{label}并执行安全收尾",
             )
             self.operation_hint.setText(
-                message or "正在结束校准，气路保持运行。"
+                message or "正在结束校准并安全关闭气路、气泵。"
             )
         elif phase in {"finished", "stopped", "failed", "rejected"}:
             global_setting.set_setting("standalone_calibration_ui_active", False)
@@ -1405,12 +1401,9 @@ class ExperimentControlPage(_BaseWorkflowPage):
         self.operation_hint.setText(f"{label}已发送到气路服务，等待停止完成事件。")
 
     def _update_calibration_buttons(self) -> None:
-        selection = gas_module_selection(global_setting.get_setting("experiment_setting"))
-        gas_enabled = (not global_setting.get_setting("environment_module_only", False)
-                       and selection["valid"] and selection["enabled"])
+        gas_enabled = not global_setting.get_setting("environment_module_only", False)
         gas_valid = bool(global_setting.get_setting("air_modules_all_valid", False))
         state = self._last_run_status
-        gas_state = global_setting.get_setting("gas_session_state", "stopped")
         before_experiment = (
             state not in {"starting", "running", "monitoring", "stopping"}
             and not getattr(self, "_last_can_stop", False)
@@ -1427,7 +1420,6 @@ class ExperimentControlPage(_BaseWorkflowPage):
             gas_enabled
             and gas_valid
             and before_experiment
-            and gas_state in {"stopped", "ready"}
             and not self._active_calibrations
             and not self._stopping_calibrations
             and self._standalone_calibration_kind is None
@@ -1439,14 +1431,7 @@ class ExperimentControlPage(_BaseWorkflowPage):
         self.stop_standalone_calibration_button.setEnabled(
             self._standalone_calibration_kind is not None
             and not self._standalone_calibration_stopping
-            and gas_state != "starting"
         )
-        close_ready = (gas_state == "ready" or (gas_state == "fault" and
-                       global_setting.get_setting("gas_session_can_close", False)))
-        close_idle_gas = close_ready and before_experiment and not self._active_calibrations
-        self.stop_button.setText("关闭气路" if close_idle_gas else "■ 终止实验")
-        if close_idle_gas:
-            self.stop_button.setEnabled(True)
 
     def on_calibration_event(self, event: str) -> None:
         """React to calibration start, finish and failed events from the backend."""
@@ -1532,17 +1517,6 @@ class ExperimentControlPage(_BaseWorkflowPage):
             self.operation_hint.setText("主窗口启动入口不可用。")
 
     def _stop_experiment(self) -> None:
-        gas_state = global_setting.get_setting("gas_session_state", "stopped")
-        if (self._last_run_status not in {"starting", "running", "monitoring", "stopping"}
-                and not self._standalone_calibration_kind
-                and (gas_state == "ready" or (gas_state == "fault" and
-                     global_setting.get_setting("gas_session_can_close", False)))):
-            if QMessageBox.question(self, "确认关闭气路", "是否执行气路关机流程？",
-                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-                if self._send_monitor_command("stop_gas_session"):
-                    self.operation_hint.setText("气路关机请求已发送。")
-            return
         if QMessageBox.question(self, "确认终止实验", "终止后将停止采集并保存当前数据，是否继续？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         self._operation_base_text = "当前操作：终止实验"
@@ -1590,11 +1564,6 @@ class ExperimentControlPage(_BaseWorkflowPage):
             and not can_stop
             and status != "stopping"
             and self._standalone_calibration_kind is None
-            and (
-                global_setting.get_setting("environment_module_only", False)
-                or not gas_module_selection(global_setting.get_setting("experiment_setting"))["enabled"]
-                or global_setting.get_setting("gas_session_state", "stopped") in {"stopped", "ready"}
-            )
         )
         self.stop_button.setEnabled((running or can_stop) and status != "stopping")
         self._update_calibration_buttons()
