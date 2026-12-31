@@ -34,6 +34,7 @@ from public.entity.enum.Public_Enum import GapSystem_Running_Type
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Timer.ProcederTimer import PeriodicTimer
 from public.function.Modbus.parallel_m1 import BOARD_KEY
+from public.function.gas_session_state import set_gas_session_state
 from public.function.promise.AsyPromise import AsyPromise
 from public.util.time_util import time_util
 
@@ -1128,7 +1129,7 @@ class UFC_UGC_ZOS_index(MyQThread):
         if should_force_finish:
             logger.error("独立校准停止等待超时，强制进入安全收尾")
             self._gas_session_ready = False
-            global_setting.set_setting("gas_session_state", "fault")
+            set_gas_session_state("fault")
             self._finish_standalone_calibration(
                 False,
                 RuntimeError("独立校准停止等待超时"),
@@ -1162,7 +1163,7 @@ class UFC_UGC_ZOS_index(MyQThread):
                 except Exception as exc:
                     errors.append(f"05-01 校准收尾未确认：{exc}")
                     self._gas_session_ready = False
-                    global_setting.set_setting("gas_session_state", "fault")
+                    set_gas_session_state("fault")
             if kind == "co2_zero_span" and board is not None and not user_stopped:
                 for phase, label in (("zero", "校零"), ("span", "Span")):
                     status = board.co2_calibration_status.get(phase)

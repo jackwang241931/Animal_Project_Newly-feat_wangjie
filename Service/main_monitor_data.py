@@ -40,6 +40,7 @@ from public.function.Modbus.Modbus_Response_Parser import get_module_name
 from public.function.Modbus.parallel_m1 import BOARD_KEY, BOARD_SOURCE, ParallelM1Board
 from Service.UFC_UGC_ZOS_Service.function.o2_compensation import calculate_o2_compensated
 from public.function.cage_control_commands import build_cage_control_command, build_legacy_lighting_commands
+from public.function.gas_session_state import publish_gas_session_state, set_gas_session_state
 from Service.flow_control_service import FlowControlService
 from public.function.ufc_flow_control import (
     confirmed_flow_setpoints, control_options, m1_confirm_pump_after_start, m1_flow_target,
@@ -144,7 +145,7 @@ def _gas_session_signature():
 
 
 def _set_gas_session_state(state, message):
-    global_setting.set_setting("gas_session_state", state)
+    set_gas_session_state(state)
     _send_main_window_status("gap_system_running_state", message)
 
 
@@ -243,6 +244,10 @@ def start_gas_session(on_ready=None, on_failed=None):
 
 def prepare_gas_for_experiment():
     def completed(success, message=""):
+        state = publish_gas_session_state()
+        if success and state != "ready":
+            success = False
+            message = "气路状态已改变，请重新开始实验。"
         _send_main_window_status("gas_session_prepared", {"success": success, "message": message})
     if global_setting.get_setting("gas_session_state", "stopped") == "ready":
         controller = ufc_ugc_zos_thread
@@ -1722,6 +1727,7 @@ class read_queue_data_Thread(MyQThread):
                             state = global_setting.get_setting("gas_session_state", "stopped")
                             if (state != "ready" or ufc_ugc_zos_thread is None
                                     or not ufc_ugc_zos_thread._gas_session_ready
+                                    or global_setting.get_setting("modbus") is None
                                     or global_setting.get_setting("gas_session_signature") != _gas_session_signature()
                                     or ufc_ugc_zos_thread.standalone_calibration_active):
                                 _send_main_window_status("start_experiment_failed",
@@ -3774,6 +3780,7 @@ def main(q, send_message_q, health_snapshot_queue=None,
     global_setting.set_setting("cage_number_list_index", None)
     global_setting.set_setting("queue", q)
     global_setting.set_setting("send_message_queue", send_message_q)
+    publish_gas_session_state()
     global_setting.set_setting("ufc_emergency_shutdown_active", False)
     global_setting.set_setting("application_shutdown_requested", False)
     global_setting.set_setting("application_shutdown_serial_closed", False)
@@ -3896,7 +3903,7 @@ def start():
             ufc_ugc_zos_thread = prepared_controller or UFC_UGC_ZOS_index()
             if prepared_controller is not None:
                 ufc_ugc_zos_thread._use_prepared_gas_session = True
-                global_setting.set_setting("gas_session_state", "experiment")
+                set_gas_session_state("experiment")
             ufc_ugc_zos_thread.start()
 
     except Exception as ex:
@@ -4347,7 +4354,7 @@ def _force_shutdown_food_trough_current_off():
 
 def stop():
     global_setting.set_setting("gas_session_can_close", False)
-    global_setting.set_setting("gas_session_state", "stopping")
+    set_gas_session_state("stopping")
     _cancel_flow_controls("stopping")
     board = global_setting.get_setting(BOARD_KEY)
     if board is not None:
@@ -4406,7 +4413,7 @@ def stop():
                 errors = stopping_controller._shutdown_errors
                 global_setting.set_setting("gas_session_signature", None)
                 global_setting.set_setting(BOARD_KEY, None)
-                global_setting.set_setting("gas_session_state", "fault" if errors else "stopped")
+                set_gas_session_state("fault" if errors else "stopped")
             def fail_gas_session(error):
                 stopping_controller._record_shutdown_error("气路", error)
                 finish_gas_session()
@@ -4416,9 +4423,9 @@ def stop():
             ufc_ugc_zos_thread=None
         elif board is not None:
             board.close()
-            global_setting.set_setting("gas_session_state", "fault")
+            set_gas_session_state("fault")
         else:
-            global_setting.set_setting("gas_session_state", "stopped")
+            set_gas_session_state("stopped")
     except Exception as e:
         monitor_stop_succeeded = False
         logger.error(f"关闭实验监测ufc_ugc_zos错误，原因：{e}")

@@ -50,6 +50,7 @@ from public.entity.MyQThread import MyQThread
 from public.entity.enum.Public_Enum import BaseInterfaceType, AppState, Tutorial_Type
 from public.entity.queue.ObjectQueueItem import ObjectQueueItem
 from public.function.Modbus.New_Mod_Bus import ModbusRTUMasterNew
+from public.function.gas_session_state import GAS_SESSION_STATES
 from public.function.promise.AsyPromise import AsyPromise
 from public.function.ufc_flow_control import remember_m1_flow_target
 from public.system_health import ExperimentRunState, HealthPolicy, HealthState, HealthStore
@@ -213,6 +214,7 @@ class read_queue_data_Thread(MyQThread):
     operation_progress_signal = pyqtSignal(int, str)
     calibration_event_signal = pyqtSignal(str)
     standalone_calibration_response_signal = pyqtSignal(object)
+    gas_session_state_signal = pyqtSignal(object)
     gas_session_prepared_signal = pyqtSignal(object)
     # Calibration detail widgets are QWidgets and must only be touched from
     # the GUI thread.  The queue reader runs in a worker thread, so it emits a
@@ -281,6 +283,8 @@ class read_queue_data_Thread(MyQThread):
                                 str(previous_state),
                                 owner,
                             )
+                    case "gas_session_state_changed":
+                        self.gas_session_state_signal.emit(message.data)
                     case "gas_session_prepared":
                         self.gas_session_prepared_signal.emit(message.data)
                     case "gap_system_running_state":
@@ -1164,6 +1168,7 @@ class MainWindow_Index(ThemedWindow):
         read_queue_data_thread.standalone_calibration_response_signal.connect(
             self._on_standalone_calibration_response
         )
+        read_queue_data_thread.gas_session_state_signal.connect(self._on_gas_session_state_changed)
         read_queue_data_thread.gas_session_prepared_signal.connect(self._on_gas_session_prepared)
         read_queue_data_thread.calibration_detail_update_signal.connect(
             self._on_calibration_detail_update
@@ -3706,6 +3711,14 @@ class MainWindow_Index(ThemedWindow):
         queue.put(ObjectQueueItem(origin="MainWindow_Index", to="main_monitor_data",
                                   title="set_experiment_basic_config", data=config, time=now))
 
+    def _on_gas_session_state_changed(self, payload):
+        if not isinstance(payload, dict):
+            return
+        state = payload.get("state")
+        if isinstance(state, str) and state in GAS_SESSION_STATES:
+            global_setting.set_setting("gas_session_state", state)
+            global_setting.set_setting("gas_session_can_close", payload.get("can_close") is True)
+
     def _on_gas_session_prepared(self, result):
         if not getattr(self, "_gas_prepare_pending", False):
             return
@@ -3849,23 +3862,17 @@ class MainWindow_Index(ThemedWindow):
         self.setEnabled(False)
         self._set_workflow_run_state(ExperimentRunState.STARTING)
         self.status_bar.update_tip("正在开启实验监测...")
-        try:
-            modbus: ModbusRTUMasterNew = global_setting.get_setting("modbus", None)
-            if gas_enabled and global_setting.get_setting("gas_session_state") == "ready":
-                if modbus is None:
-                    raise RuntimeError("气路串口连接已丢失，请先关机再启动")
-            elif modbus is None:
+        if not gas_enabled:
+            try:
+                modbus = global_setting.get_setting("modbus")
+                if modbus is not None:
+                    modbus.close()
                 modbus = ModbusRTUMasterNew(port, baudrate=115200, timeout=float(
                     global_setting.get_setting('monitor_data')['Serial']['timeout']), )
                 global_setting.set_setting("modbus", modbus)
-            else:
-                modbus.close()
-                modbus = ModbusRTUMasterNew(port, baudrate=115200, timeout=float(
-                    global_setting.get_setting('monitor_data')['Serial']['timeout']), )
-                global_setting.set_setting("modbus", modbus)
-        except Exception as error:
-            self._mark_workflow_operation_failed("start", error)
-            return
+            except Exception as error:
+                self._mark_workflow_operation_failed("start", error)
+                return
         # 开始实验
         global_setting.set_setting("app_state", AppState.MONITORING)
         # The legacy app state must switch now to unlock its existing control
