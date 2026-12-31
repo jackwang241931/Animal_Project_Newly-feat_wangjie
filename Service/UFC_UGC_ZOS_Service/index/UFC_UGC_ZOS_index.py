@@ -142,6 +142,8 @@ class UFC_UGC_ZOS_index(MyQThread):
         self._standalone_air_calibration_started = False
         self._standalone_stop_watchdog_event = threading.Event()
         self._standalone_worker_thread = None
+        self._gas_session_ready = False
+        self._use_prepared_gas_session = False
 
         self.send_message = {
             'port': '',
@@ -781,6 +783,116 @@ class UFC_UGC_ZOS_index(MyQThread):
         self.UFC_gas_path_system_obj.set_startup_status(startup_status)
         return startup_status
 
+    def start_gas_session(self):
+        """Execute A once, leaving the gas path open for calibration or acquisition."""
+        self._prepare_new_start()
+        def confirm_ready(_):
+            if self._experiment_stop_requested:
+                raise RuntimeError("气路启动已取消")
+            board = global_setting.get_setting(BOARD_KEY)
+            if not self.ZOS_gas_path_system_obj.zos_start_status:
+                raise RuntimeError("ZOS 启动未确认")
+            if not self.UFC_gas_path_system_obj.ufc_start_time_state:
+                raise RuntimeError("UFC 启动未确认")
+            if board is not None and not board.startup_complete:
+                raise RuntimeError("05-01 启动或预热未完成")
+            self._gas_session_ready = True
+
+        def unavailable_status(error):
+            if global_setting.get_setting(BOARD_KEY) is None:
+                raise RuntimeError(str(error))
+            logger.warning(f"UFC初始状态未确认，继续现有启动步骤：{error}")
+
+        return (
+            AsyPromise(self.UFC_gas_state_check_obj.read_start_status)
+            .then(self._remember_ufc_start_status, unavailable_status)
+            .then(lambda _: AsyPromise(self.ZOS_gas_path_system_obj.start))
+            .then(lambda _: AsyPromise(self.UGC_gas_path_system_obj.start))
+            .then(lambda _: AsyPromise(self.UFC_gas_path_system_obj.start))
+            .then(confirm_ready)
+        )
+
+    def _run_prepared_calibration(self, worker, step):
+        """Keep A's gas path open while the selected calibration runs."""
+        def execute(resolve, reject):
+            old_prepared = getattr(worker, "gas_path_prepared_before_calibration", False)
+            old_keep = getattr(worker, "keep_gas_path_open_after_calibration", False)
+            worker.gas_path_prepared_before_calibration = True
+            worker.keep_gas_path_open_after_calibration = True
+            def finish(callback, *args):
+                worker.gas_path_prepared_before_calibration = old_prepared
+                worker.keep_gas_path_open_after_calibration = old_keep
+                callback(*args)
+            try:
+                step(lambda *args: finish(resolve, *args),
+                     lambda error=None: finish(reject, error))
+            except Exception as exc:
+                finish(reject, exc)
+        return AsyPromise(execute)
+
+    def start_experiment_with_gas_session(self, mode):
+        """Run optional B–D stages without repeating A, then enter E."""
+        if not self._gas_session_ready:
+            return AsyPromise.reject_immediately("请先完成气路启动 A")
+        self._prepare_new_start()
+        self.Startup_air_calibration_obj.parallel_m1_board = global_setting.get_setting(BOARD_KEY)
+        chain = AsyPromise.resolve_immediately(None)
+        if mode in {"zero", "full"}:
+            chain = chain.then(lambda _: self._run_prepared_calibration(
+                self.Zero_carlibration_obj, self.zero_carlibration_obj_calibrate_wrapped))
+        if mode in {"span", "full"}:
+            chain = chain.then(lambda _: self._run_prepared_calibration(
+                self.Range_carlibration_obj, self.span_carlibration_obj_calibrate_wrapped))
+        if mode == "co2_o2_span_air":
+            chain = chain.then(lambda _: AsyPromise(self.co2_zero_calibration_obj_calibrate_wrapped))
+            chain = chain.then(lambda _: AsyPromise(
+                self.co2_span_calibration_obj_calibrate_wrapped, keep_m1_span_path=True))
+        if mode in {"o2_span_air", "co2_o2_span_air"}:
+            step = (self.Startup_o2_span_air_calibration_obj.run_span_only_keep_span
+                    if mode == "co2_o2_span_air"
+                    else self.Startup_o2_span_air_calibration_obj.run_span_only)
+            chain = chain.then(lambda _: AsyPromise(step)).then(self._handoff_o2_span_handler_to_full_air)
+            if mode == "co2_o2_span_air":
+                chain = chain.then(lambda _: AsyPromise(
+                    self.Startup_o2_span_air_calibration_obj.prepare_air_path))
+        if mode in {"air", "o2_span_air", "co2_o2_span_air"}:
+            chain = (chain
+                     .then(lambda _: AsyPromise(self.Startup_air_calibration_obj.start))
+                     .then(lambda _: AsyPromise(self.Startup_air_calibration_obj.wait_air_calibration_prepare))
+                     .then(lambda _: AsyPromise(self.Startup_air_calibration_obj.run))
+                     .then(lambda _: AsyPromise(self.Startup_air_calibration_obj.stop)))
+        if mode in {"o2_span_air", "co2_o2_span_air"}:
+            chain = chain.then(lambda _: AsyPromise(
+                self.Startup_o2_span_air_calibration_obj.complete_after_full_air))
+        return chain.then(lambda _: AsyPromise(self._finish_prepared_experiment_start))
+
+    def _finish_prepared_experiment_start(self, resolve, reject):
+        if self._experiment_stop_requested or not self._gas_session_ready:
+            reject("气路已停止，无法开始实验")
+            return
+        resolve()
+
+    def _prepared_run_complete(self, _):
+        self.update_start_state(None)
+        return self.gas_state_check_handle().then(lambda _: self.stop())
+
+    def _report_prepared_experiment_failure(self, error):
+        if self._experiment_stop_requested:
+            return
+        queue = global_setting.get_setting("queue")
+        if queue:
+            queue.put(ObjectQueueItem(
+                origin="UFC_UGC_ZOS_index", to="MainWindow_index",
+                title="start_experiment_failed", data=str(error),
+                time=time_util.get_format_from_time(time.time()),
+            ))
+        commands = global_setting.get_setting("send_message_queue")
+        if commands is not None:
+            commands.put(ObjectQueueItem(
+                origin="UFC_UGC_ZOS_index", to="main_monitor_data", title="stop",
+                data=None, time=time_util.get_format_from_time(time.time()),
+            ))
+
     @property
     def standalone_calibration_active(self):
         with self._standalone_calibration_lock:
@@ -796,6 +908,8 @@ class UFC_UGC_ZOS_index(MyQThread):
             return {"success": False, "message": "应用正在关闭，无法启动独立校准"}
         if global_setting.get_setting("port", None) is None:
             return {"success": False, "message": "未选择串口，无法启动独立校准"}
+        if not self._gas_session_ready:
+            return {"success": False, "message": "请先完成气路启动 A，再执行校准"}
 
         with self._standalone_calibration_lock:
             if self._standalone_calibration_active:
@@ -834,7 +948,7 @@ class UFC_UGC_ZOS_index(MyQThread):
             "phase": "accepted",
             "kind": kind,
             "label": label,
-            "message": f"{label}已启动；完成后只关闭气路，不会启动实验",
+            "message": f"{label}已启动；完成后保持气路运行，不会启动实验",
         }
 
     def start_standalone_calibration(self, kind, pre_reserved=False):
@@ -858,28 +972,15 @@ class UFC_UGC_ZOS_index(MyQThread):
                 }
 
         try:
-            self._prepare_startup_calibration_cages()
             self.update_status_main_signal_gui_update.send(
                 f"{time_util.get_format_from_time(time.time())} | "
                 f"启动独立校准：{label}；本次不会启动实验",
                 title=GapSystem_Running_Type.STARTUP_AIR_CALIBRATION,
             )
 
-            chain = (
-                self._run_standalone_step(
-                    self.UFC_gas_state_check_obj.read_start_status
-                )
-                .then(self._remember_ufc_start_status)
-                .then(lambda _: self._run_standalone_step(
-                    self.ZOS_gas_path_system_obj.start
-                ))
-                .then(lambda _: self._run_standalone_step(
-                    self.UGC_gas_path_system_obj.start
-                ))
-                .then(lambda _: self._run_standalone_step(
-                    self.UFC_gas_path_system_obj.start
-                ))
-            )
+            if not self._gas_session_ready:
+                raise RuntimeError("请先完成气路启动 A，再执行校准")
+            chain = AsyPromise.resolve_immediately(None)
 
             if kind == "co2_zero_span":
                 chain = (
@@ -935,7 +1036,7 @@ class UFC_UGC_ZOS_index(MyQThread):
             "phase": "accepted",
             "kind": kind,
             "label": label,
-            "message": f"{label}已启动；完成后只关闭气路，不会启动实验",
+            "message": f"{label}已启动；完成后保持气路运行，不会启动实验",
         }
 
     def _run_standalone_step(self, operation):
@@ -980,11 +1081,7 @@ class UFC_UGC_ZOS_index(MyQThread):
                 }
             self._standalone_user_stop_requested = True
 
-        # Set every cancellation source immediately.  The active promise chain
-        # will reject after its current serial operation unwinds, then the one
-        # shared finish path sends the calibration-end command (when needed)
-        # and closes ZOS/UFC/UGC in the documented order.
-        self._experiment_stop_requested = True
+        # Cancel the calibration only. A owns the running gas path.
         global_setting.set_setting("calibration_cancel_requested", True)
         self._runtime_air_stop_event.set()
         if self.Startup_o2_span_air_calibration_obj is not None:
@@ -992,16 +1089,6 @@ class UFC_UGC_ZOS_index(MyQThread):
         for calibration in (self.Zero_carlibration_obj, self.Range_carlibration_obj):
             if calibration is not None:
                 calibration.is_STOP = True
-
-        if self.ZOS_gas_path_system_obj is not None:
-            self.ZOS_gas_path_system_obj.is_stop = True
-        if (
-                self.UFC_gas_path_system_obj is not None
-                and self.UFC_gas_path_system_obj.ufc_gas_path_system_start_thread is not None
-        ):
-            self.UFC_gas_path_system_obj.ufc_gas_path_system_start_thread.is_stop = True
-        global stop_flag
-        stop_flag = True
 
         status_message = (
             f"收到停止独立校准请求：{label}；正在终止当前步骤并执行安全收尾"
@@ -1040,6 +1127,8 @@ class UFC_UGC_ZOS_index(MyQThread):
             )
         if should_force_finish:
             logger.error("独立校准停止等待超时，强制进入安全收尾")
+            self._gas_session_ready = False
+            global_setting.set_setting("gas_session_state", "fault")
             self._finish_standalone_calibration(
                 False,
                 RuntimeError("独立校准停止等待超时"),
@@ -1067,6 +1156,13 @@ class UFC_UGC_ZOS_index(MyQThread):
                 errors.append(f"安全收尾异常：{stop_error}")
             errors.extend(pre_stop_errors)
             errors.extend(str(item) for item in self._shutdown_errors)
+            if board is not None and board.calibration_active:
+                try:
+                    board.finish_calibration()
+                except Exception as exc:
+                    errors.append(f"05-01 校准收尾未确认：{exc}")
+                    self._gas_session_ready = False
+                    global_setting.set_setting("gas_session_state", "fault")
             if kind == "co2_zero_span" and board is not None and not user_stopped:
                 for phase, label in (("zero", "校零"), ("span", "Span")):
                     status = board.co2_calibration_status.get(phase)
@@ -1076,7 +1172,7 @@ class UFC_UGC_ZOS_index(MyQThread):
             if user_stopped and not errors:
                 success = True
                 phase = "stopped"
-                message = f"{label}已停止，结束校准及气路安全收尾已完成"
+                message = f"{label}已停止，校准收尾完成，气路保持运行"
             else:
                 success = bool(stage_success and not errors)
                 phase = "finished" if success else "failed"
@@ -1087,7 +1183,7 @@ class UFC_UGC_ZOS_index(MyQThread):
                     )
                 else:
                     message = (
-                        f"{label}完成，气路已安全关闭，实验未启动"
+                        f"{label}完成，气路保持运行，实验未启动"
                         if success
                         else f"{label}失败或收尾未确认：{'；'.join(errors) or '未知错误'}"
                     )
@@ -1116,6 +1212,11 @@ class UFC_UGC_ZOS_index(MyQThread):
             )
 
         def stop_gas_paths():
+            # A owns the gas session. A standalone calibration ends only its
+            # own stage; F is requested explicitly by the operator.
+            if self._gas_session_ready:
+                complete()
+                return
             try:
                 stop_promise = self.stop_btn_handle()
                 stop_promise.then(
@@ -1357,7 +1458,8 @@ class UFC_UGC_ZOS_index(MyQThread):
     def run_btn_handle(self):
 
         global auto_wait_event, stop_flag
-        auto_wait_event.wait()
+        if not self._use_prepared_gas_session:
+            auto_wait_event.wait()
         barrier = global_setting.get_setting("barrier")
         if stop_flag:
             return AsyPromise.reject_immediately("run_btn_handle在启动过程中时遇到停止指令")
@@ -1387,6 +1489,10 @@ class UFC_UGC_ZOS_index(MyQThread):
             return AsyPromise.reject_immediately("气路启动已取消")
         if self.zos_start_timer is not None:
             self.zos_start_timer.stop()
+        if self._use_prepared_gas_session:
+            return (AsyPromise(self.UFC_gas_path_system_obj.run)
+                    .then(lambda _: AsyPromise(self.UGC_gas_path_system_obj.run))
+                    .then(lambda _: AsyPromise(self.ZOS_gas_path_system_obj.run)))
         p = AsyPromise(self.UFC_gas_path_system_obj.run).then(
             lambda v: AsyPromise(
                 self.UGC_gas_path_system_obj.run
@@ -1419,6 +1525,7 @@ class UFC_UGC_ZOS_index(MyQThread):
         # Mark the user intent first so a concurrently rejected calibration
         # chain is treated as cancellation, not as a second failure rollback.
         self._experiment_stop_requested = True
+        self._gas_session_ready = False
         board = global_setting.get_setting(BOARD_KEY)
         if board is not None:
             board.cancel()
@@ -1897,6 +2004,13 @@ class UFC_UGC_ZOS_index(MyQThread):
         global_setting.set_setting("startup_calibration_mode", startup_calibration_mode)
         global_setting.set_setting("is_auto_calibration", startup_calibration_mode != "none")
         logger.critical(f"{self.name} startup_calibration_mode: {startup_calibration_mode}")
+        if self._use_prepared_gas_session:
+            self.start_experiment_with_gas_session(startup_calibration_mode).then(
+                lambda _: self.run_btn_handle()
+            ).then(self._prepared_run_complete).catch(
+                self._report_prepared_experiment_failure
+            )
+            return
         if startup_calibration_mode == "full":
             self.start_btn_handle_with_calibration().then(
                 lambda _: self.run_btn_handle().then(
